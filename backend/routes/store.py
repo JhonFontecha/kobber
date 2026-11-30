@@ -17,12 +17,15 @@ import threading
 import time
 from pathlib import Path
 from urllib.parse import urlparse
+from uuid import UUID
 
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from catalog_search import search_score
+from memory_store import MemoryStore
 from store_pricing import (
     CAMPOS_TARJETA,
     METODOS_PAGO,
@@ -37,14 +40,15 @@ router = APIRouter()
 log = logging.getLogger("kobber.store")
 
 _EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-_CACHE_TTL = 60
+_FILTER_TTL = 8 * 60
+_CATALOG_MAX_AGE = 180
 _WIDTHS = (320, 480, 800, 1200)
 _IMAGE_HOST = "www.truper.com"
 _IMAGE_PREFIX = "/media/"
 
 _col_cache: dict[tuple[str, str], bool] = {}
 _cache_lock = threading.Lock()
-_cache: dict = {"exp": 0.0, "items": None, "categorias": None, "marcas": None}
+_filter_cache = None
 _fixture_store = None
 _fixture_announced = False
 
@@ -55,11 +59,11 @@ _VARIANT_BASE = (
 
 
 def clear_store_cache():
-    global _fixture_store
+    global _fixture_store, _filter_cache
     _col_cache.clear()
     _fixture_store = None
     with _cache_lock:
-        _cache.update(exp=0.0, items=None, categorias=None, marcas=None)
+        _filter_cache = None
 
 
 def _fixtures_enabled() -> bool:
@@ -152,9 +156,13 @@ def _public_variant(variant: dict, venta: int, anterior, descuento, descripcion,
 
 
 def _build_item(row: dict) -> dict | None:
-    if not isinstance(row, dict) or row.get("vendible") is False:
+    if not isinstance(row, dict) or row.get("vendible") is False or row.get("estado") == "descartado":
         return None
-    fotos = sorted(_filas(row.get("product_images")), key=_orden_foto)
+    fotos = [
+        dict(img, url=img.get("thumb_480") or img["url"])
+        for img in sorted(_filas(row.get("product_images")), key=_orden_foto)
+        if img.get("url")
+    ]
     compartidas = [img["url"] for img in fotos if img.get("url") and img.get("variant_id") is None]
     urls = list(dict.fromkeys(compartidas + [img["url"] for img in fotos if img.get("url")]))
     atributos = []
@@ -191,7 +199,7 @@ def _build_item(row: dict) -> dict | None:
     if not variantes:
         return None
 
-    variantes.sort(key=lambda v: v["precio_venta"])
+    variantes.sort(key=lambda v: (v["precio_venta"], str(v["id"])))
     primaria = variantes[0]
 
     return {
@@ -261,83 +269,86 @@ def _detail_payload(item: dict) -> dict:
     return payload
 
 
-def _load_catalog():
-    now = time.monotonic()
-    with _cache_lock:
-        if _cache["items"] is not None and now < _cache["exp"]:
-            return _cache["items"], _cache["categorias"], _cache["marcas"]
-
-    db = _db()
-    select = (
-        "id, nombre, descripcion, marca, categoria, categoria_ml, caracteristicas"
-        f"{_product_extra(db)}, "
-        f"product_variants({_variant_cols(db)}), "
-        "product_images(url, orden, variant_id), "
-        "product_attributes(nombre, valor, unidad, variant_id)"
-    )
-    try:
-        rows = (
-            db.table("products")
-            .select(select)
-            .neq("estado", "descartado")
-            .order("nombre")
-            .execute()
-            .data
-            or []
-        )
-    except Exception:
-        log.exception("No se pudo leer el catálogo")
-        raise HTTPException(status_code=503, detail="No se pudo cargar el catálogo.")
-
-    # Una fila mala no puede tumbar GET /productos: eso salía como 500 de uvicorn,
-    # no como el 503 de arriba, porque este armado queda fuera de ese try.
+def _fixture_items(db):
     items = []
-    for row in _filas(rows):
+    for row in _filas(db.table("products").select("*").execute().data):
         try:
             item = _build_item(row)
-        except Exception:
-            log.exception("Producto %s omitido del catálogo", row.get("id") if isinstance(row, dict) else None)
+        except (KeyError, TypeError, ValueError):
+            log.warning("Producto de prueba omitido del catálogo")
             continue
         if item:
             items.append(item)
-    try:
-        categorias = sorted({item["categoria_ml"] for item in items if isinstance(item.get("categoria_ml"), str)})
-        marcas = sorted({item["marca"] for item in items if isinstance(item.get("marca"), str)})
-    except TypeError:
-        log.exception("No se pudieron armar los filtros del catálogo")
-        categorias, marcas = [], []
-    with _cache_lock:
-        _cache.update(exp=time.monotonic() + _CACHE_TTL, items=items, categorias=categorias, marcas=marcas)
-    return items, categorias, marcas
+    return items
 
 
-def _matches(item: dict, q: str) -> bool:
-    blob = " ".join([
-        item.get("nombre") or "",
-        item.get("marca") or "",
-        item.get("categoria") or "",
-        item.get("categoria_ml") or "",
-        item.get("descripcion") or "",
-        " ".join((v.get("clave") or "") for v in item["variantes"]),
-        " ".join((v.get("descripcion") or "") for v in item["variantes"]),
-        " ".join((v.get("descripcion_corta") or "") for v in item["variantes"]),
-    ]).lower()
-    return q.lower() in blob
+def _fixture_catalog_list(items, params):
+    rows = [
+        item for item in items
+        if (not params["p_categorias"] or item["categoria_ml"] in params["p_categorias"])
+        and (not params["p_marcas"] or item["marca"] in params["p_marcas"])
+        and (params["p_min_price"] is None or item["precio"] >= params["p_min_price"])
+        and (params["p_max_price"] is None or item["precio"] <= params["p_max_price"])
+        and (not params["p_en_oferta"] or item["descuento"] is not None)
+    ]
+    scores = {}
+    if params["p_q"]:
+        scores = {item["id"]: search_score(item, params["p_q"]) for item in rows}
+        fts = [item for item in rows if scores[item["id"]][0]]
+        rows = fts or [item for item in rows if scores[item["id"]][1] >= 0.5]
 
-
-def _sort(items: list[dict], orden: str):
-    if orden == "precio-asc":
-        items.sort(key=lambda item: item["precio"])
-    elif orden == "precio-desc":
-        items.sort(key=lambda item: item["precio"], reverse=True)
+    rows.sort(key=lambda item: (item["nombre"].lower(), item["id"]))
+    orden = params["p_orden"]
+    if orden in {"precio-asc", "precio-desc"}:
+        rows.sort(key=lambda item: item["precio"], reverse=orden == "precio-desc")
     elif orden == "descuento":
-        items.sort(key=lambda item: (item.get("descuento") or 0, item["nombre"]), reverse=True)
-    else:
-        items.sort(key=lambda item: (item.get("nombre") or "").lower())
+        rows.sort(key=lambda item: item["descuento"] or 0, reverse=True)
+    elif orden == "relevancia" and scores:
+        rows.sort(key=lambda item: scores[item["id"]], reverse=True)
+    page, size = params["p_page"], params["p_page_size"]
+    start = (page - 1) * size
+    return {
+        "productos": [_list_payload(item) for item in rows[start:start + size]],
+        "total": len(rows), "page": page, "page_size": size,
+        "pages": (len(rows) + size - 1) // size,
+    }
 
 
-def _cache_header(response: Response, seconds: int = 30):
-    response.headers["Cache-Control"] = f"public, max-age={seconds}"
+def _catalog_filters(db, margen, fixture_items=None):
+    global _filter_cache
+    with _cache_lock:
+        if _filter_cache:
+            cached_db, cached_margen, exp, filters = _filter_cache
+            if cached_db is db and cached_margen == margen and time.monotonic() < exp:
+                return filters
+        if fixture_items is None:
+            filters = db.rpc("catalog_filters", {"p_margen_default": margen}).execute().data
+        else:
+            filters = {
+                name: sorted({item[key] for item in fixture_items if isinstance(item[key], str)})
+                for name, key in (("categorias", "categoria_ml"), ("marcas", "marca"))
+            }
+        _filter_cache = (db, margen, time.monotonic() + _FILTER_TTL, filters)
+        return filters
+
+
+def _rpc_card(card, plazo_default):
+    # Keep the HTTP allowlist independent of the database function's output.
+    fields = (
+        "id", "nombre", "marca", "categoria", "categoria_ml", "precio",
+        "precio_anterior", "descuento", "imagen",
+    )
+    variant_fields = ("id", "clave", "descripcion", "precio_venta", "precio_anterior", "descuento")
+    return {
+        **{key: card[key] for key in fields},
+        "disponible": True,
+        "plazo_envio": card.get("plazo_envio") or plazo_default,
+        "variantes": [{key: v[key] for key in variant_fields} for v in card["variantes"]],
+    }
+
+
+def _cache_header(response: Response):
+    response.headers["Cache-Control"] = f"public, max-age={_CATALOG_MAX_AGE}"
 
 
 @router.get("/productos")
@@ -349,55 +360,68 @@ def list_productos(
     min_price: float | None = None,
     max_price: float | None = None,
     en_oferta: bool = False,
-    orden: str = "nombre",
+    orden: str | None = None,
     page: int = 1,
     page_size: int = 24,
 ):
-    # `margen` no es un parámetro: si el cliente lo manda, FastAPI lo ignora.
-    items, categorias, marcas = _load_catalog()
-    filtered = list(items)
-    if q and q.strip():
-        needle = q.strip()
-        filtered = [item for item in filtered if _matches(item, needle)]
-    if categoria:
-        wanted = set(categoria)
-        filtered = [item for item in filtered if item.get("categoria_ml") in wanted]
-    if marca:
-        wanted = set(marca)
-        filtered = [item for item in filtered if item.get("marca") in wanted]
-    if min_price is not None:
-        filtered = [item for item in filtered if item["precio"] >= min_price]
-    if max_price is not None:
-        filtered = [item for item in filtered if item["precio"] <= max_price]
-    if en_oferta:
-        filtered = [item for item in filtered if item.get("descuento")]
-
-    _sort(filtered, orden if orden in {"nombre", "precio-asc", "precio-desc", "descuento", "relevancia"} else "nombre")
-    page_size = min(max(int(page_size or 24), 1), 48)
-    page = max(int(page or 1), 1)
-    total = len(filtered)
-    pages = (total + page_size - 1) // page_size if total else 0
-    start = (page - 1) * page_size
-    _cache_header(response, 30)
-    return {
-        "productos": [_list_payload(item) for item in filtered[start:start + page_size]],
-        "total": total,
-        "page": page,
-        "page_size": page_size,
-        "pages": pages,
-        "categorias": categorias,
-        "marcas": marcas,
+    cfg = settings()
+    q = (q or "").strip() or None
+    if orden not in {"nombre", "precio-asc", "precio-desc", "descuento", "relevancia"}:
+        orden = "relevancia" if q else "nombre"
+    params = {
+        "p_q": q, "p_categorias": categoria, "p_marcas": marca,
+        "p_min_price": min_price, "p_max_price": max_price,
+        "p_en_oferta": en_oferta, "p_orden": orden,
+        "p_page": max(page, 1), "p_page_size": min(max(page_size, 1), 48),
+        "p_margen_default": cfg["margen_default"],
     }
+    try:
+        db = _db()
+        if isinstance(db, MemoryStore):
+            items = _fixture_items(db)
+            payload = _fixture_catalog_list(items, params)
+            filters = _catalog_filters(db, cfg["margen_default"], items)
+        else:
+            payload = db.rpc("catalog_list", params).execute().data
+            filters = _catalog_filters(db, cfg["margen_default"])
+        result = {key: payload[key] for key in ("total", "page", "page_size", "pages")}
+        result.update({key: filters[key] for key in ("categorias", "marcas")})
+        result["productos"] = [_rpc_card(card, cfg["plazo_envio"]) for card in payload["productos"]]
+    except Exception:
+        log.exception("No se pudo leer el catálogo")
+        raise HTTPException(status_code=503, detail="No se pudo cargar el catálogo.")
+    _cache_header(response)
+    return result
 
 
 @router.get("/productos/{product_id}")
 def get_producto(product_id: str, response: Response):
-    items, _, _ = _load_catalog()
-    for item in items:
-        if str(item["id"]) == str(product_id):
-            _cache_header(response, 30)
-            return _detail_payload(item)
-    raise HTTPException(status_code=404, detail="Producto no encontrado")
+    try:
+        db = _db()
+        image_columns = "url, orden, variant_id"
+        if not isinstance(db, MemoryStore):
+            try:
+                product_id = str(UUID(product_id))
+            except ValueError:
+                raise HTTPException(status_code=404, detail="Producto no encontrado")
+            image_columns += ", thumb_480"
+        select = (
+            "id, nombre, descripcion, marca, categoria, categoria_ml, caracteristicas, estado"
+            f"{_product_extra(db)}, product_variants({_variant_cols(db)}), "
+            f"product_images({image_columns}), product_attributes(nombre, valor, unidad, variant_id)"
+        )
+        rows = db.table("products").select(select).eq("id", product_id).limit(1).execute().data
+        row = next(iter(_filas(rows)), None)
+        item = _build_item(row)
+    except HTTPException:
+        raise
+    except Exception:
+        log.exception("No se pudo leer el producto")
+        raise HTTPException(status_code=503, detail="No se pudo cargar el producto.")
+    if not item:
+        raise HTTPException(status_code=404, detail="Producto no encontrado")
+    _cache_header(response)
+    return _detail_payload(item)
 
 
 @router.get("/pagos")
@@ -713,15 +737,11 @@ def imagen(src: str, w: int = 480):
     cache_dir.mkdir(parents=True, exist_ok=True)
     target = cache_dir / f"{digest}.webp"
     if not target.exists():
-        from io import BytesIO
-        from PIL import Image
+        from store_thumbnails import thumbnail_webp
 
         raw = _fetch_upstream(url)
         try:
-            with Image.open(BytesIO(raw)) as photo:
-                photo = photo.convert("RGB")
-                photo.thumbnail((width, width * 2), Image.Resampling.LANCZOS)
-                photo.save(target, "WEBP", quality=75, method=6)
+            target.write_bytes(thumbnail_webp(raw, width))
         except HTTPException:
             raise
         except Exception:
@@ -753,10 +773,16 @@ def sitemap():
         "/tienda/nosotros",
     ]
     try:
-        items, _, _ = _load_catalog()
-        paths.extend(f"/tienda/producto/{item['id']}" for item in items)
-    except HTTPException:
-        items = []
+        db = _db()
+        if isinstance(db, MemoryStore):
+            ids = [item["id"] for item in _fixture_items(db)]
+        else:
+            ids = db.rpc("catalog_filters", {
+                "p_margen_default": settings()["margen_default"], "p_include_ids": True,
+            }).execute().data
+        paths.extend(f"/tienda/producto/{product_id}" for product_id in ids)
+    except Exception:
+        log.exception("No se pudo leer el catálogo del sitemap")
     urls = "\n".join(f"  <url><loc>{base}{path}</loc></url>" for path in paths)
     xml = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'

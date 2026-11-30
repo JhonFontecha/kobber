@@ -4,7 +4,7 @@ import useCartStore from '../store/cartStore'
 import { fmt } from '../lib/format'
 import ProductImage from './ProductImage'
 
-export default function ProductCard({ producto, onQuickView }) {
+export default function ProductCard({ producto, onQuickView, priority = false }) {
   const addItem = useCartStore(s => s.addItem)
   const setOpen = useCartStore(s => s.setOpen)
 
@@ -48,6 +48,7 @@ export default function ProductCard({ producto, onQuickView }) {
           src={imagen}
           alt={producto.nombre}
           width={480}
+          priority={priority}
           sizes="(max-width: 640px) 45vw, 240px"
           className="w-full h-full object-contain p-3 group-hover:scale-105 transition-transform duration-300"
         />

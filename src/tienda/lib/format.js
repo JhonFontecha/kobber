@@ -22,6 +22,7 @@ export function imageSrc(url, w = 480) {
   if (!url) return ''
   try {
     const parsed = new URL(url)
+    if (parsed.pathname.startsWith('/storage/v1/object/public/catalogo-thumbs/')) return url
     if (parsed.protocol === 'https:' && parsed.hostname === 'www.truper.com' && parsed.pathname.startsWith('/media/')) {
       return `/api/store/imagen?w=${w}&src=${encodeURIComponent(url)}`
     }
