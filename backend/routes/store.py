@@ -157,6 +157,16 @@ def _build_item(row: dict) -> dict | None:
     fotos = sorted(_filas(row.get("product_images")), key=_orden_foto)
     compartidas = [img["url"] for img in fotos if img.get("url") and img.get("variant_id") is None]
     urls = list(dict.fromkeys(compartidas + [img["url"] for img in fotos if img.get("url")]))
+    atributos = []
+    atributos_variante = {}
+    for attr in _filas(row.get("product_attributes")):
+        owner = attr.get("variant_id")
+        public_attr = {key: attr.get(key) for key in ("nombre", "valor", "unidad")}
+        if owner is None:
+            atributos.append(public_attr)
+        else:
+            atributos_variante.setdefault(owner, []).append(public_attr)
+
     variantes = []
     for variant in _filas(row.get("product_variants")):
         if variant.get("estado") in _ESTADOS_OCULTOS:
@@ -173,15 +183,16 @@ def _build_item(row: dict) -> dict | None:
             img["url"] for img in fotos
             if img.get("url") and variant_id is not None and img.get("variant_id") == variant_id
         ]
-        variantes.append(_public_variant(
+        public_variant = _public_variant(
             variant, venta, anterior, descuento, row.get("descripcion"), propias + compartidas,
-        ))
+        )
+        public_variant["atributos"] = atributos_variante.get(variant_id, [])
+        variantes.append(public_variant)
     if not variantes:
         return None
 
     variantes.sort(key=lambda v: v["precio_venta"])
     primaria = variantes[0]
-    atributos = [a for a in _filas(row.get("product_attributes")) if not a.get("variant_id")]
 
     return {
         "id": row["id"],
@@ -191,10 +202,7 @@ def _build_item(row: dict) -> dict | None:
         "categoria": row.get("categoria"),
         "categoria_ml": row.get("categoria_ml"),
         "caracteristicas": row.get("caracteristicas") or [],
-        "atributos": [
-            {"nombre": a.get("nombre"), "valor": a.get("valor"), "unidad": a.get("unidad")}
-            for a in atributos
-        ],
+        "atributos": atributos,
         "variantes": variantes,
         "imagenes": urls,
         "imagen": next(iter(primaria["imagenes"] or urls), None),
@@ -235,12 +243,20 @@ def _list_payload(item: dict) -> dict:
 
 def _detail_payload(item: dict) -> dict:
     payload = _list_payload(item)
+    familia = item.get("atributos") or []
+    variantes = []
+    for variante in item["variantes"]:
+        por_nombre = {
+            (a["nombre"] or "").strip().casefold(): a
+            for a in familia + variante["atributos"]
+        }
+        variantes.append({**variante, "atributos": list(por_nombre.values())})
     payload.update({
         "descripcion": item.get("descripcion"),
         "caracteristicas": item.get("caracteristicas") or [],
-        "atributos": item.get("atributos") or [],
+        "atributos": familia,
         "imagenes": item.get("imagenes") or [],
-        "variantes": item["variantes"],
+        "variantes": variantes,
     })
     return payload
 

@@ -543,7 +543,7 @@ function ProductCard({
   // Normalize field names: handles both Claude extraction format and Supabase format
   const variantes  = p.variantes       || p.product_variants || []
   const imagenes   = p.imagenes        || p.product_images   || []
-  const primeraSku = variantes[0]?.clave || variantes[0]?.codigo || p.sku
+  const primeraSku = variantes[0]?.codigo || p.sku
 
   // ── Mejorar con IA ──────────────────────────────────────────────────────────
   const [enhancing,     setEnhancing]     = useState(false)
@@ -2080,7 +2080,7 @@ function FlowTab({ onToast }) {
   const [searchMode,  setSearchMode]  = useState('idle')
   const [products,    setProducts]    = useState([])
   const [variantPcts,   setVariantPcts]   = useState({})
-  const [productStocks, setProductStocks] = useState({})  // {product_id: stock}
+  const [variantStocks, setVariantStocks] = useState({})  // {variant_id: stock}
   const [summary,     setSummary]     = useState(null)
   const [pastedText,  setPastedText]  = useState('')
   const [defaultPct,  setDefaultPct]  = useState(0)
@@ -2135,12 +2135,13 @@ function FlowTab({ onToast }) {
     const vp = {}
     const st = {}
     for (const p of prods) {
-      for (const v of (p.product_variants || []))
+      for (const v of (p.product_variants || [])) {
         vp[v.id] = pctMap[p.id] ?? null
-      st[p.id] = 3  // stock por defecto
+        st[v.id] = v.stock_ml ?? v.stock ?? 100
+      }
     }
     setVariantPcts(vp)
-    setProductStocks(st)
+    setVariantStocks(st)
   }
 
   const setProductPct = (p, pct) =>
@@ -2253,7 +2254,7 @@ function FlowTab({ onToast }) {
       const fd = new FormData()
       fd.append('ml_file', file)
       fd.append('product_ids', JSON.stringify(products.map(p => p.id)))
-      fd.append('product_stocks', JSON.stringify(productStocks))
+      fd.append('product_stocks', JSON.stringify(variantStocks))
       const r = await adminFetch(`/api/analyzer/fill-blank-template?margen=${defaultPct || 0}`, { method: 'POST', body: fd })
       if (!r.ok) { const e = await r.json(); throw new Error(e.detail || 'Error') }
 
@@ -2276,7 +2277,7 @@ function FlowTab({ onToast }) {
       URL.revokeObjectURL(url)
 
       if (faltantes > 0) {
-        onToast({ type: 'error', text: `⚠️ ${publicados} publicados, ${faltantes} faltantes. Revisa el resumen.` })
+        onToast({ type: 'error', text: `⚠️ ${publicados} preparados, ${faltantes} faltantes. Revisa el resumen.` })
       } else {
         onToast({ type: 'ok', text: `✅ ${publicados} variantes en ${hojas} hojas. Descargado.` })
       }
@@ -2436,10 +2437,11 @@ function FlowTab({ onToast }) {
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <label style={{ fontSize: '12px', color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>Stock:</label>
-                <input type="number" min={0} max={9999} defaultValue={3}
+                <input type="number" min={0} max={9999} placeholder="—" aria-label="Stock para todas las variantes"
                   onChange={e => {
-                    const v = Number(e.target.value) || 3
-                    setProductStocks(prev => Object.fromEntries(Object.keys(prev).map(k => [k, v])))
+                    if (e.target.value === '') return
+                    const v = Number(e.target.value)
+                    setVariantStocks(prev => Object.fromEntries(Object.keys(prev).map(k => [k, v])))
                   }}
                   style={{ width: 70, padding: '4px 8px', fontSize: '12px', border: '1px solid var(--border)', borderRadius: 'var(--radius-sm)', background: 'var(--surface)' }} />
               </div>
@@ -2475,12 +2477,23 @@ function FlowTab({ onToast }) {
                     </div>
                     <span style={{ fontSize: '12px', color: 'var(--accent)', fontFamily: 'monospace', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{code||'—'}</span>
                     <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>{pDist!=null?`$${pDist.toLocaleString()}`:'—'}</span>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-                      <input type="number" min={0} max={9999} value={productStocks[p.id]??3}
-                        onChange={e => setProductStocks(prev => ({ ...prev, [p.id]: e.target.value===''?3:Number(e.target.value) }))}
-                        style={{ width: 48, padding: '3px 5px', fontSize: '12px', textAlign: 'center', background: 'transparent', border: '1px solid transparent', borderRadius: 'var(--radius-sm)', color: 'var(--text-primary)', outline: 'none' }}
-                        onFocus={e => e.target.style.borderColor='var(--accent)'}
-                        onBlur={e  => e.target.style.borderColor='transparent'} />
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      {(p.product_variants || []).map(v => (
+                        <label key={v.id} style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 2, fontSize: '11px' }}>
+                          {p.product_variants.length > 1 && <span>{v.clave || v.codigo}</span>}
+                          <input type="number" min={0} max={9999} value={variantStocks[v.id]}
+                            aria-label={`Stock de ${v.clave || v.codigo || p.nombre}`}
+                            onChange={e => setVariantStocks(prev => ({
+                              ...prev, [v.id]: e.target.value === '' ? '' : Number(e.target.value),
+                            }))}
+                            onBlur={e => {
+                              if (e.target.value === '') {
+                                setVariantStocks(prev => ({ ...prev, [v.id]: v.stock_ml ?? v.stock ?? 100 }))
+                              }
+                            }}
+                            style={{ width: 48, padding: '3px 5px', fontSize: '12px', textAlign: 'center', background: 'transparent', border: '1px solid var(--border)', borderRadius: 'var(--radius-sm)', color: 'var(--text-primary)' }} />
+                        </label>
+                      ))}
                     </div>
                     <span style={{ fontSize: '12px', fontWeight: '600', color: pVenta!=null?'#2E7D52':'var(--text-tertiary)' }}>
                       {pVenta!=null?`$${pVenta.toLocaleString()}`:'—'}
@@ -2698,7 +2711,7 @@ function FlowTab({ onToast }) {
                   <div>
                     <p style={{ margin: 0, fontSize: '13px', fontWeight: '700',
                       color: fillResumen.faltantes?.length ? '#F57F17' : '#1B5E20' }}>
-                      {fillResumen.publicados?.length} variantes publicadas
+                      {fillResumen.publicados?.length} variantes preparadas
                       {fillResumen.faltantes?.length > 0 && ` · ${fillResumen.faltantes.length} faltantes`}
                     </p>
                     <p style={{ margin: 0, fontSize: '11px', color: 'var(--text-tertiary)' }}>
@@ -2757,7 +2770,7 @@ function FlowTab({ onToast }) {
                   <div style={{ border: '1px solid #FFCC80', borderRadius: 'var(--radius-md)', overflow: 'hidden' }}>
                     <div style={{ background: '#FFF3E0', padding: '8px 14px', display: 'flex', justifyContent: 'space-between' }}>
                       <span style={{ fontSize: '12px', fontWeight: '700', color: '#E65100' }}>
-                        ❌ No publicados — hoja faltante en la plantilla
+                        ❌ No exportados — hoja faltante en la plantilla
                       </span>
                       <span style={{ fontSize: '11px', color: '#BF360C' }}>
                         {fillResumen.faltantes.length} variante(s)

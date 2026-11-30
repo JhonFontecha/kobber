@@ -103,16 +103,17 @@ ISSUE_LABELS = {
 
 
 def _fotos_str_for_variant(images: list[dict], variant_id: str | None) -> str:
-    """
-    Cada variante tiene su propio código y por lo tanto sus propias fotos.
-    Prioriza las imágenes etiquetadas con esa variante; si no tiene ninguna,
-    cae a las imágenes sin variante asociada (fotos genéricas del producto).
-    """
-    imgs = images or []
-    propias = [i for i in imgs if variant_id and i.get("variant_id") == variant_id]
-    chosen = propias or [i for i in imgs if not i.get("variant_id")] or imgs
-    chosen = sorted(chosen, key=lambda x: x.get("orden", 0))
-    return ",".join(i["url"] for i in chosen[:8])
+    propias = []
+    compartidas = []
+    for img in sorted(images or [], key=lambda i: i.get("orden") or 0):
+        if not img.get("url"):
+            continue
+        owner = img.get("variant_id")
+        if owner is None:
+            compartidas.append(img["url"])
+        elif owner == variant_id:
+            propias.append(img["url"])
+    return ",".join(list(dict.fromkeys(propias + compartidas))[:8])
 
 
 def _detect_col(headers: list, keywords: list[str]) -> int | None:
@@ -1413,7 +1414,7 @@ async def fill_blank_template(
     ml_file:        UploadFile = File(...),
     margen:         float = 0,
     product_ids:    Optional[str] = Form(None),
-    product_stocks: Optional[str] = Form(None),  # JSON {product_id: stock}
+    product_stocks: Optional[str] = Form(None),  # JSON {variant_id: stock}
 ):
     """
     Recibe una plantilla vacía de ML (descargada del scraper).
@@ -1433,58 +1434,28 @@ async def fill_blank_template(
     if not hojas:
         raise HTTPException(400, "No se encontraron hojas de categorías en el archivo")
 
-    ai_client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
-
-    # Parsear product_ids si se enviaron
-    ids_filter: list | None = None
+    ids_filter = None
     if product_ids:
         try:
             ids_filter = json.loads(product_ids)
-        except Exception:
+        except ValueError:
             ids_filter = [i.strip() for i in product_ids.split(",") if i.strip()]
 
-    # Parsear stocks por producto {product_id: stock}
-    stocks_map: dict = {}
+    stocks_map = {}
     if product_stocks:
         try:
-            stocks_map = json.loads(product_stocks)
-        except Exception:
+            parsed_stocks = json.loads(product_stocks)
+            if isinstance(parsed_stocks, dict):
+                stocks_map = parsed_stocks
+        except ValueError:
             pass
 
-    # ── Cargar BD con categoria_ml y atributos ────────────────────────────────
     db = get_client()
-
-    # Resincronizar categoria_ml con las hojas reales del archivo que el
-    # usuario efectivamente descargó y subió acá — la categoría que el
-    # scraper agregó (o la que el usuario corrigió a mano en ML antes de
-    # descargar) puede diferir de lo que ya había guardado en la BD.
-    plan_path = "/tmp/ml_category_plan.json"
-    if os.path.exists(plan_path):
-        try:
-            with open(plan_path) as f:
-                plan = json.load(f)
-            nombres_plan = [item["producto"] for item in plan if item.get("producto")]
-            por_nombre = {
-                p["nombre"]: p for p in
-                db.table("products").select("id, nombre, categoria_ml").in_("nombre", nombres_plan).execute().data
-            } if nombres_plan else {}
-            hojas_set = set(hojas)
-            for item in plan:
-                cat_real = item.get("etiqueta_real") or item.get("category_name")
-                p = por_nombre.get(item.get("producto"))
-                if not p or not cat_real or cat_real not in hojas_set:
-                    continue
-                if p.get("categoria_ml") != cat_real:
-                    db.table("products").update({"categoria_ml": cat_real}).eq("id", p["id"]).execute()
-        except Exception as e:
-            print(f"[fill_blank_template] no se pudo resincronizar categoria_ml: {e}")
-
     query = db.table("products").select(
         "id, nombre, descripcion, marca, categoria_ml, caracteristicas, "
         "product_attributes(nombre, valor, unidad, variant_id), "
-        "product_variants(id, clave, codigo, nc, precio_distribuidor, stock, stock_ml, "
-        "porcentaje_kobber, porcentaje_ml, "
-        "titulos_sugeridos, product_attributes(nombre, valor, unidad)), "
+        "product_variants(id, clave, codigo, descripcion, descripcion_larga, "
+        "precio_distribuidor, stock, stock_ml, porcentaje_ml), "
         "product_images(url, orden, variant_id)"
     ).not_.is_("categoria_ml", "null")
 
@@ -1492,6 +1463,74 @@ async def fill_blank_template(
         query = query.in_("id", ids_filter)
 
     productos_bd = query.execute().data
+    # Respetar la categoría del scraper para este Excel sin modificar el catálogo.
+    plan_path = "/tmp/ml_category_plan.json"
+    if os.path.exists(plan_path):
+        try:
+            with open(plan_path) as f:
+                plan = json.load(f)
+            categorias = {
+                item.get("producto"): item.get("etiqueta_real") or item.get("category_name")
+                for item in plan
+            }
+            for producto in productos_bd:
+                categoria = categorias.get(producto["nombre"])
+                if categoria in hojas:
+                    producto["categoria_ml"] = categoria
+        except (OSError, ValueError, AttributeError, TypeError) as e:
+            print(f"[fill_blank_template] no se pudo aplicar el plan de categorías: {e}")
+
+    resumen_data = render_ml_variant_template(
+        wb, ml_bytes, productos_bd, margen, stocks_map,
+        ai_client=anthropic.Anthropic(api_key=ANTHROPIC_API_KEY),
+    )
+
+    import base64
+    resumen = base64.b64encode(json.dumps(resumen_data, ensure_ascii=False).encode()).decode()
+    buf = BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+
+    fname = f"kobber_ML_completo_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition":    f"attachment; filename={fname}",
+            "X-Filas":                str(len(resumen_data["publicados"])),
+            "X-Hojas":                str(len(resumen_data["hojas"])),
+            "X-Publicados":           str(len(resumen_data["publicados"])),
+            "X-Faltantes":            str(len(resumen_data["faltantes"])),
+            "X-Resumen":              resumen,
+            "Access-Control-Expose-Headers": "X-Filas,X-Hojas,X-Publicados,X-Faltantes,X-Resumen",
+        },
+    )
+
+
+def _ml_variant_title(nombre: str, variante: dict) -> str:
+    nombre = nombre.strip()
+    etiqueta = next((
+        str(valor).strip() for valor in (
+            variante.get("descripcion"), variante.get("clave"), variante.get("codigo"),
+        ) if valor and str(valor).strip()
+    ), "")
+    if not etiqueta or not nombre:
+        return (nombre or etiqueta)[:60]
+    # Reservar parte del título para la etiqueta cuando el nombre es largo.
+    etiqueta_max = max(16, 59 - len(nombre))
+    if len(etiqueta) > etiqueta_max:
+        limite = etiqueta[:etiqueta_max].rfind(" ")
+        etiqueta = etiqueta[:limite if limite > 0 else etiqueta_max].rstrip()
+    return f"{nombre[:59 - len(etiqueta)].rstrip()} {etiqueta}"
+
+
+def render_ml_variant_template(
+    wb, ml_bytes: bytes, productos_bd: list[dict], margen: float = 0,
+    stocks_map: dict | None = None, *, ai_client=None,
+) -> dict:
+    """Rellena la plantilla en memoria y devuelve el resumen de filas preparadas."""
+    stocks_map = stocks_map or {}
+    hojas = [s for s in wb.sheetnames if s.lower() not in ("ayuda", "extra info")]
 
     # Mapa directo: categoria_ml → lista de productos
     cat_to_products: dict = {}
@@ -1503,27 +1542,17 @@ async def fill_blank_template(
     # ── Detectar columnas de atributos en una hoja ─────────────────────────────
     _SKIP_COLS = {"buybox_formula", "hidden_pictures", "cantidad de caracteres",
                   "cargo por vender", "costo por ofrecer cuotas"}
-    _STANDARD  = set(_ML_FIELD_KEYWORDS.keys())
 
-    def _attr_col_maps(ws) -> tuple[dict, dict]:
+    def _attr_col_maps(ws, header_row) -> tuple[dict, dict, list]:
         """
-        Retorna (attr_cols, unit_cols):
+        Retorna (attr_cols, unit_cols, native_variant_cols):
           attr_cols: nombre_atributo_lower → col (columna de valor)
           unit_cols: nombre_atributo_lower → col (columna de unidad)
         """
         attr_cols: dict = {}
         unit_cols: dict = {}
 
-        # Encontrar la fila de headers
-        header_row = 3
-        for row in range(2, 6):
-            hits = sum(1 for c in range(1, ws.max_column + 1)
-                       if ws.cell(row, c).value and
-                       any(kw in str(ws.cell(row, c).value).lower()
-                           for kws in _ML_FIELD_KEYWORDS.values() for kw in kws))
-            if hits >= 4:
-                header_row = row
-                break
+        native_variant_cols = []
 
         for col in range(1, ws.max_column + 1):
             header = str(ws.cell(header_row, col).value or "").strip()
@@ -1538,13 +1567,12 @@ async def fill_blank_template(
                 unit_cols[attr_name] = col
             # Columna de variante: "Varía por: X"
             elif header_l.startswith("varía por:") or header_l.startswith("varia por:"):
-                attr_name = header_l.split(":", 1)[1].strip().split(" de ")[0].strip()
-                attr_cols.setdefault(attr_name, col)
+                native_variant_cols.append(col)
             # Columna de atributo normal (no estándar)
             elif not any(kw in header_l for kws in _ML_FIELD_KEYWORDS.values() for kw in kws):
                 attr_cols[header_l] = col
 
-        return attr_cols, unit_cols
+        return attr_cols, unit_cols, native_variant_cols
 
     # ── Detectar faltantes: productos sin hoja coincidente ────────────────────
     hojas_set = set(hojas)
@@ -1564,15 +1592,19 @@ async def fill_blank_template(
                     })
 
     # ── Rellenar cada hoja ─────────────────────────────────────────────────────
-    total_filas = 0
-
     for hoja in hojas:
         ws = wb[hoja]
         cols, header_row = _ml_col_map_with_row(ws)
         if "titulo" not in cols:
             continue
 
-        attr_cols, unit_cols = _attr_col_maps(ws)
+        attr_cols, unit_cols, native_variant_cols = _attr_col_maps(ws, header_row)
+        codigo_col = next((
+            cell.column for cell in ws[header_row]
+            if str(cell.value or "").strip().lower() in {"código", "codigo", "código interno", "codigo interno"}
+        ), None)
+        if codigo_col:
+            attr_cols = {name: col for name, col in attr_cols.items() if col != codigo_col}
 
         # Opciones válidas de dropdown (columna → valores) → nombre de atributo → valores
         dropdown_by_col = _extract_dropdown_options(ml_bytes, hoja)
@@ -1581,19 +1613,21 @@ async def fill_blank_template(
             for name, col in attr_cols.items()
             if col in dropdown_by_col
         }
+        attr_template_cols = set(attr_cols.values()) | set(unit_cols.values())
 
         rows_for_inference: list = []   # filas escritas en esta hoja para inferencia Claude
 
         # Primera fila vacía de datos
-        first_empty = 9
-        while ws.cell(first_empty, cols["titulo"]).value:
-            first_empty += 1
+        first_empty = max(
+            (row for row in range(9, ws.max_row + 1) if ws.cell(row, cols["titulo"]).value),
+            default=8,
+        ) + 1
 
         # Copiar valores por defecto de la fila de ejemplo (fila 8)
         default_vals: dict = {}
         for field, col in cols.items():
             v = ws.cell(8, col).value
-            if v and field not in ("titulo", "ean", "sku", "stock", "precio", "descripcion"):
+            if v and field not in ("titulo", "ean", "sku", "stock", "precio", "descripcion", "modelo"):
                 default_vals[col] = v
 
         productos_hoja = cat_to_products.get(hoja, [])
@@ -1603,14 +1637,15 @@ async def fill_blank_template(
 
             # Atributos de familia (variant_id = None)
             familia_attrs = {
-                a["nombre"].lower(): a
+                a["nombre"].strip().casefold(): a
                 for a in (p.get("product_attributes") or [])
-                if not a.get("variant_id")
+                if a.get("variant_id") is None
             }
 
-            # Título genérico para todas las variantes del producto (recomendación Ayuda ML)
-            # Usar nombre + marca sin clave específica, para que sea igual en todas las variantes
-            titulo_generico = f"{p.get('nombre', '')} {p.get('marca', '')}".strip()[:60]
+            attrs_por_variante = defaultdict(dict)
+            for attr in p.get("product_attributes") or []:
+                if attr.get("variant_id") is not None:
+                    attrs_por_variante[attr["variant_id"]][attr["nombre"].strip().casefold()] = attr
 
             variantes_p = p.get("product_variants") or []
             for v_idx, v in enumerate(variantes_p):
@@ -1622,105 +1657,113 @@ async def fill_blank_template(
                 if precio and pct_ml:
                     precio = round(precio * (1 + pct_ml / 100), 2)
 
-                # Atributos de variante
-                variante_attrs = {
-                    a["nombre"].lower(): a
-                    for a in (v.get("product_attributes") or [])
-                }
-                all_attrs = {**familia_attrs, **variante_attrs}
+                all_attrs = {**familia_attrs, **attrs_por_variante.get(v.get("id"), {})}
                 fotos_str = _fotos_str_for_variant(imagenes_producto, v.get("id"))
+                titulo = _ml_variant_title(p.get("nombre") or "", v)
+                descripcion = v.get("descripcion_larga") or p.get("descripcion") or ""
 
-                # Títulos: usar los de BD si existen, si no el título genérico
-                titulos = v.get("titulos_sugeridos") or [titulo_generico]
+                # Valores por defecto de la fila ejemplo
+                for col, val in default_vals.items():
+                    ws.cell(first_empty, col).value = val
 
-                # Una fila por cada título de la variante
-                for titulo in titulos:
-                    # Valores por defecto de la fila ejemplo
-                    for col, val in default_vals.items():
-                        ws.cell(first_empty, col).value = val
+                def w(field, val):
+                    if field in cols and val not in (None, ""):
+                        ws.cell(first_empty, cols[field]).value = val
 
-                    def w(field, val):
-                        if field in cols and val not in (None, ""):
-                            ws.cell(first_empty, cols[field]).value = val
-
-                    w("titulo",           titulo)
-                    w("sku",              _coerce_numero(codigo))
-                    w("modelo",           clave)
-                    w("marca",            p.get("marca", ""))
-                    w("descripcion",      p.get("descripcion", ""))
-                    stock_default = v.get("stock_ml")
+                w("titulo",           titulo)
+                w("sku",              codigo)
+                if codigo_col and codigo:
+                    ws.cell(first_empty, codigo_col).value = codigo
+                w("modelo",           clave)
+                w("marca",            p.get("marca", ""))
+                w("descripcion",      descripcion)
+                stock_val = stocks_map.get(str(v.get("id")))
+                if stock_val is None and len(variantes_p) == 1:
                     stock_val = stocks_map.get(str(p["id"]), stocks_map.get(p["id"]))
-                    if stock_val is None:
-                        stock_val = stock_default if stock_default is not None else 100
-                    w("stock", int(stock_val))
-                    w("condicion",        "Nuevo")
-                    w("formato_venta",    _detectar_formato_venta(p.get("nombre", "")))
-                    # ML rechaza la fila si se manda cualquier valor que no sea un código
-                    # real o esta opción exacta — nunca "Otra razón".
-                    w("codigo_universal", "El producto no tiene código registrado")
-                    w("costo_envio",      "A cargo del comprador")
-                    w("forma_envio",      "Mercado Envíos")
-                    w("garantia_tipo",    "Garantía del vendedor")
-                    w("garantia_tiempo",  30)
-                    w("retiro_persona",   "No acepto")
-                    if precio is not None:
-                        w("precio", precio)
-                    if "fotos" in cols and fotos_str:
-                        ws.cell(first_empty, cols["fotos"]).value = fotos_str
+                if stock_val in (None, ""):
+                    stock_val = v.get("stock_ml")
+                if stock_val is None:
+                    stock_val = v.get("stock")
+                if stock_val is None:
+                    stock_val = 100
+                w("stock", int(stock_val))
+                w("condicion",        "Nuevo")
+                w("formato_venta",    _detectar_formato_venta(p.get("nombre", "")))
+                # ML rechaza la fila si se manda cualquier valor que no sea un código
+                # real o esta opción exacta — nunca "Otra razón".
+                w("codigo_universal", "El producto no tiene código registrado")
+                w("costo_envio",      "A cargo del comprador")
+                w("forma_envio",      "Mercado Envíos")
+                w("garantia_tipo",    "Garantía del vendedor")
+                w("garantia_tiempo",  30)
+                w("retiro_persona",   "No acepto")
+                if precio is not None:
+                    w("precio", precio)
+                if "fotos" in cols:
+                    ws.cell(first_empty, cols["fotos"]).value = fotos_str or None
+                for col in native_variant_cols:
+                    ws.cell(first_empty, col).value = None
+                for col in attr_template_cols:
+                    cell = ws.cell(first_empty, col)
+                    if isinstance(cell.value, str) and cell.value.strip().lower() in {
+                        "seleccionar", "escribe o elige un valor",
+                    }:
+                        cell.value = None
 
-                    # "Cuotas" no es un campo estándar (no está en `cols`, se detecta
-                    # como atributo dinámico) — regla de negocio: siempre "Cuotas extra",
-                    # no "Cuotas". Escribirlo acá evita que quede a criterio de Claude.
-                    if "cuotas" in attr_cols:
-                        ws.cell(first_empty, attr_cols["cuotas"]).value = "Cuotas extra"
+                # "Cuotas" no es un campo estándar (no está en `cols`, se detecta
+                # como atributo dinámico) — regla de negocio: siempre "Cuotas extra",
+                # no "Cuotas". Escribirlo acá evita que quede a criterio de Claude.
+                if "cuotas" in attr_cols:
+                    ws.cell(first_empty, attr_cols["cuotas"]).value = "Cuotas extra"
 
-                    # Atributos específicos de la categoría
-                    for attr_name_l, attr in all_attrs.items():
-                        valor  = str(attr.get("valor") or "").strip()
-                        unidad = str(attr.get("unidad") or "").strip()
-                        if not valor:
-                            continue
-                        target_col = attr_cols.get(attr_name_l)
-                        if not target_col:
-                            for col_name, col_num in attr_cols.items():
-                                if attr_name_l in col_name or col_name in attr_name_l:
-                                    target_col = col_num
-                                    break
-                        if target_col:
-                            ws.cell(first_empty, target_col).value = _coerce_numero(valor)
-                            if unidad:
-                                unit_col = unit_cols.get(attr_name_l)
-                                if not unit_col:
-                                    for col_name, col_num in unit_cols.items():
-                                        if attr_name_l in col_name or col_name in attr_name_l:
-                                            unit_col = col_num
-                                            break
-                                if unit_col:
-                                    ws.cell(first_empty, unit_col).value = unidad
+                # Atributos específicos de la categoría
+                for attr_name_l, attr in all_attrs.items():
+                    attr_name_l = attr_name_l.replace("_", " ")
+                    if attr_name_l == "largo total" and "largo total" not in attr_cols:
+                        attr_name_l = "largo"
+                    valor = str(attr["valor"]).strip() if attr.get("valor") is not None else ""
+                    unidad = str(attr.get("unidad") or "").strip()
+                    if not valor:
+                        continue
+                    target_col = attr_cols.get(attr_name_l)
+                    if not target_col:
+                        for col_name, col_num in attr_cols.items():
+                            if col_name.startswith(attr_name_l + " "):
+                                target_col = col_num
+                                break
+                    if target_col:
+                        ws.cell(first_empty, target_col).value = _coerce_numero(valor)
+                        unit_col = unit_cols.get(attr_name_l)
+                        if not unit_col:
+                            unit_col = next((
+                                col_num for col_name, col_num in unit_cols.items()
+                                if col_name.startswith(attr_name_l + " ")
+                            ), None)
+                        if unit_col:
+                            ws.cell(first_empty, unit_col).value = unidad or None
 
-                    atributos_conocidos = {
-                        attr.get("nombre", attr_name_l): (
-                            f"{attr.get('valor', '')} {attr.get('unidad', '')}".strip()
-                        )
-                        for attr_name_l, attr in all_attrs.items()
-                        if attr.get("valor")
-                    }
-                    rows_for_inference.append({
-                        "row_num":    first_empty,
-                        "nombre":     p.get("nombre", ""),
-                        "marca":      p.get("marca", ""),
-                        "categoria":  p.get("categoria_ml", ""),
-                        "clave":      clave,
-                        "descripcion": p.get("descripcion") or "",
-                        "caracteristicas": p.get("caracteristicas") or [],
-                        "atributos_conocidos": atributos_conocidos,
-                    })
-                    first_empty += 1
-                    total_filas += 1
+                atributos_conocidos = {
+                    attr.get("nombre", attr_name_l): (
+                        f"{attr.get('valor', '')} {attr.get('unidad', '')}".strip()
+                    )
+                    for attr_name_l, attr in all_attrs.items()
+                    if attr.get("valor")
+                }
+                rows_for_inference.append({
+                    "row_num":    first_empty,
+                    "nombre":     p.get("nombre", ""),
+                    "marca":      p.get("marca", ""),
+                    "categoria":  p.get("categoria_ml", ""),
+                    "clave":      clave,
+                    "descripcion": descripcion,
+                    "caracteristicas": p.get("caracteristicas") or [],
+                    "atributos_conocidos": atributos_conocidos,
+                })
+                first_empty += 1
 
                 publicados.append({
-                    "nombre": p["nombre"][:60],
-                    "clave":  clave,
+                    "nombre": titulo,
+                    "clave":  clave or codigo,
                     "hoja":   hoja,
                 })
 
@@ -1744,31 +1787,9 @@ async def fill_blank_template(
             _limpiar_filas(ws, first_empty, ws.max_row)
 
         # Inferir atributos vacíos con Claude para todas las filas de esta hoja
-        _fill_attrs_claude(ws, rows_for_inference, attr_cols, ai_client, attr_options)
+        if ai_client is not None:
+            _fill_attrs_claude(ws, rows_for_inference, attr_cols, ai_client, attr_options)
 
         _formatear_hoja(ws, header_row, first_empty)
 
-    import base64 as _b64
-    resumen = _b64.b64encode(json.dumps({
-        "publicados": publicados,
-        "faltantes":  faltantes,
-        "hojas":      hojas,  # hojas reales del archivo subido — para reasignar categoria_ml a mano
-    }, ensure_ascii=False).encode()).decode()
-
-    buf = BytesIO()
-    wb.save(buf); buf.seek(0)
-
-    fname = f"kobber_ML_completo_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
-    return StreamingResponse(
-        buf,
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={
-            "Content-Disposition":    f"attachment; filename={fname}",
-            "X-Filas":                str(total_filas),
-            "X-Hojas":                str(len(hojas)),
-            "X-Publicados":           str(len(publicados)),
-            "X-Faltantes":            str(len(faltantes)),
-            "X-Resumen":              resumen,
-            "Access-Control-Expose-Headers": "X-Filas,X-Hojas,X-Publicados,X-Faltantes,X-Resumen",
-        },
-    )
+    return {"publicados": publicados, "faltantes": faltantes, "hojas": hojas}

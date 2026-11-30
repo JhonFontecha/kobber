@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { useParams, Link } from 'react-router-dom'
+import { useParams, useSearchParams, Link } from 'react-router-dom'
 import { ShoppingCart, Package, ChevronLeft, ChevronRight, CheckCircle2, ArrowLeft } from 'lucide-react'
 import useCartStore from '../store/cartStore'
 import { fetchProductoDetalle } from '../hooks/useStoreProducts'
@@ -9,10 +9,11 @@ import Seo from '../components/Seo'
 
 export default function ProductDetailPage() {
   const { id } = useParams()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const variantId = searchParams.get('variante')
   const [producto, setProducto] = useState(null)
   const [loading, setLoading] = useState(true)
-  const [varIdx, setVarIdx] = useState(0)
-  const [imgIdx, setImgIdx] = useState(0)
+  const [gallery, setGallery] = useState({ variantId: null, index: 0 })
   const [added, setAdded] = useState(false)
   const addItem = useCartStore(s => s.addItem)
   const setOpen = useCartStore(s => s.setOpen)
@@ -20,7 +21,7 @@ export default function ProductDetailPage() {
   useEffect(() => {
     setLoading(true)
     fetchProductoDetalle(id)
-      .then(p => { setProducto(p); setVarIdx(0); setImgIdx(0) })
+      .then(p => { setProducto(p); setGallery({ variantId: null, index: 0 }) })
       .catch(() => setProducto(null))
       .finally(() => setLoading(false))
   }, [id])
@@ -42,10 +43,26 @@ export default function ProductDetailPage() {
     </div>
   )
 
-  const variante = producto.variantes[varIdx]
+  const linkedVariant = producto.variantes.find(v => String(v.id) === variantId)
+  const variante = linkedVariant ?? producto.variantes[0]
+  const imgIdx = gallery.variantId === variante?.id ? gallery.index : 0
+  const setImgIdx = index => setGallery({ variantId: variante?.id, index })
+  const etiqueta = variante?.descripcion_corta || variante?.clave
+  const nombre = etiqueta ? `${producto.nombre} · ${etiqueta}` : producto.nombre
+  const path = `/tienda/producto/${producto.id}${linkedVariant ? `?variante=${encodeURIComponent(linkedVariant.id)}` : ''}`
+  const atributos = variante?.atributos ?? producto.atributos
+
+  const selectVariant = variant => {
+    setImgIdx(0)
+    setSearchParams(params => {
+      const next = new URLSearchParams(params)
+      next.set('variante', variant.id)
+      return next
+    })
+  }
   const precio = variante?.precio_venta ?? producto.precio
   const anterior = variante?.precio_anterior
-  const imagenes = variante?.imagenes?.length ? variante.imagenes : (producto.imagenes ?? [])
+  const imagenes = variante?.imagenes ?? producto.imagenes ?? []
   const descripcion = variante?.descripcion || producto.descripcion
   const descripcionCorta = (descripcion || producto.nombre || '').replace(/\s+/g, ' ').slice(0, 160)
 
@@ -55,7 +72,7 @@ export default function ProductDetailPage() {
       id: `${producto.id}-${variante.id}`,
       productId: producto.id,
       variantId: variante.id,
-      nombre: `${producto.nombre}${variante.descripcion_corta ? ' · ' + variante.descripcion_corta : ''}`,
+      nombre,
       marca: producto.marca,
       clave: variante.clave,
       precio,
@@ -69,9 +86,9 @@ export default function ProductDetailPage() {
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 min-w-0 overflow-x-clip">
       <Seo
-        title={producto.nombre}
+        title={linkedVariant ? nombre : producto.nombre}
         description={descripcionCorta}
-        path={`/tienda/producto/${producto.id}`}
+        path={path}
         image={imagenes[0]}
         type="product"
       />
@@ -108,13 +125,13 @@ export default function ProductDetailPage() {
                 {imagenes.length > 1 && (
                   <>
                     <button type="button" aria-label="Foto anterior"
-                      onClick={() => setImgIdx(i => (i - 1 + imagenes.length) % imagenes.length)}
+                      onClick={() => setImgIdx((imgIdx - 1 + imagenes.length) % imagenes.length)}
                       className="absolute left-3 top-1/2 -translate-y-1/2 w-10 h-10 bg-white/90 rounded-full
                                  flex items-center justify-center hover:bg-white shadow-card transition-colors">
                       <ChevronLeft size={18} aria-hidden="true" />
                     </button>
                     <button type="button" aria-label="Foto siguiente"
-                      onClick={() => setImgIdx(i => (i + 1) % imagenes.length)}
+                      onClick={() => setImgIdx((imgIdx + 1) % imagenes.length)}
                       className="absolute right-3 top-1/2 -translate-y-1/2 w-10 h-10 bg-white/90 rounded-full
                                  flex items-center justify-center hover:bg-white shadow-card transition-colors">
                       <ChevronRight size={18} aria-hidden="true" />
@@ -147,7 +164,7 @@ export default function ProductDetailPage() {
           <div className="min-w-0">
             <p className="text-sm font-bold text-kobber-700 uppercase tracking-widest">{producto.marca}</p>
             <h1 className="text-2xl sm:text-3xl font-bold text-graphite-900 leading-tight mt-1 break-words">
-              {producto.nombre}
+              {linkedVariant ? nombre : producto.nombre}
             </h1>
             {producto.categoria_ml && (
               <p className="text-sm text-graphite-600 mt-2 break-words">{producto.categoria_ml}</p>
@@ -171,13 +188,10 @@ export default function ProductDetailPage() {
                 {variante?.descripcion_corta && <span className="ml-2 text-graphite-900">— {variante.descripcion_corta}</span>}
               </p>
               <div className="flex flex-wrap gap-2">
-                {producto.variantes.map((v, i) => (
-                  <button type="button" key={v.id} onClick={() => {
-                    setVarIdx(i)
-                    setImgIdx(0)
-                  }}
+                {producto.variantes.map(v => (
+                  <button type="button" key={v.id} onClick={() => selectVariant(v)} aria-pressed={v.id === variante?.id}
                     className={`max-w-full px-4 py-2 rounded-lg text-sm font-medium border-2 transition-all break-words
-                      ${i === varIdx
+                      ${v.id === variante?.id
                         ? 'bg-kobber-500 text-white border-kobber-500 shadow-sm'
                         : 'border-graphite-200 text-graphite-700 hover:border-kobber-500 hover:text-kobber-700'}`}>
                     {v.clave}
@@ -224,11 +238,11 @@ export default function ProductDetailPage() {
             </div>
           )}
 
-          {producto.atributos?.length > 0 && (
+          {atributos?.length > 0 && (
             <div className="border-t border-graphite-200 pt-5 min-w-0">
               <h2 className="font-semibold text-graphite-900 mb-3">Especificaciones</h2>
               <dl className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
-                {producto.atributos.map((a, i) => (
+                {atributos.map((a, i) => (
                   <div key={i} className="bg-graphite-50 rounded-lg px-3 py-2 min-w-0">
                     <dt className="text-[10px] font-semibold text-graphite-600 uppercase tracking-wide break-words">{a.nombre}</dt>
                     <dd className="text-sm font-medium text-graphite-900 mt-0.5 break-words [overflow-wrap:anywhere]">
