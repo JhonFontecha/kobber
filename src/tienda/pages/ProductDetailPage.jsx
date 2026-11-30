@@ -45,8 +45,9 @@ export default function ProductDetailPage() {
   const variante = producto.variantes[varIdx]
   const precio = variante?.precio_venta ?? producto.precio
   const anterior = variante?.precio_anterior
-  const imagenes = producto.imagenes ?? []
-  const descripcionCorta = (producto.descripcion || producto.nombre || '').replace(/\s+/g, ' ').slice(0, 160)
+  const imagenes = variante?.imagenes?.length ? variante.imagenes : (producto.imagenes ?? [])
+  const descripcion = variante?.descripcion || producto.descripcion
+  const descripcionCorta = (descripcion || producto.nombre || '').replace(/\s+/g, ' ').slice(0, 160)
 
   const handleAdd = () => {
     if (!variante) return
@@ -54,7 +55,7 @@ export default function ProductDetailPage() {
       id: `${producto.id}-${variante.id}`,
       productId: producto.id,
       variantId: variante.id,
-      nombre: `${producto.nombre}${variante.descripcion ? ' · ' + variante.descripcion : ''}`,
+      nombre: `${producto.nombre}${variante.descripcion_corta ? ' · ' + variante.descripcion_corta : ''}`,
       marca: producto.marca,
       clave: variante.clave,
       precio,
@@ -167,11 +168,14 @@ export default function ProductDetailPage() {
             <div className="min-w-0">
               <p className="text-sm font-semibold text-graphite-700 mb-3 break-words">
                 Seleccionar variante
-                {variante?.descripcion && <span className="ml-2 text-graphite-900">— {variante.descripcion}</span>}
+                {variante?.descripcion_corta && <span className="ml-2 text-graphite-900">— {variante.descripcion_corta}</span>}
               </p>
               <div className="flex flex-wrap gap-2">
                 {producto.variantes.map((v, i) => (
-                  <button type="button" key={v.id} onClick={() => setVarIdx(i)}
+                  <button type="button" key={v.id} onClick={() => {
+                    setVarIdx(i)
+                    setImgIdx(0)
+                  }}
                     className={`max-w-full px-4 py-2 rounded-lg text-sm font-medium border-2 transition-all break-words
                       ${i === varIdx
                         ? 'bg-kobber-500 text-white border-kobber-500 shadow-sm'
@@ -197,11 +201,11 @@ export default function ProductDetailPage() {
             {added ? <><CheckCircle2 size={18} aria-hidden="true" /> Agregado al carrito</> : <><ShoppingCart size={18} aria-hidden="true" /> Agregar al carrito</>}
           </button>
 
-          {producto.descripcion && (
+          {descripcion && (
             <div className="border-t border-graphite-200 pt-5 min-w-0">
               <h2 className="font-semibold text-graphite-900 mb-3">Descripción</h2>
               <div className="text-sm text-graphite-700 leading-relaxed whitespace-pre-line break-words [overflow-wrap:anywhere]">
-                {producto.descripcion}
+                {descripcion}
               </div>
             </div>
           )}

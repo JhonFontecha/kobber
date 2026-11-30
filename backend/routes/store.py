@@ -97,8 +97,9 @@ def _has_col(db, table: str, column: str) -> bool:
 
 def _variant_cols(db) -> str:
     cols = _VARIANT_BASE
-    if _has_col(db, "product_variants", "precio_anterior"):
-        cols += ", precio_anterior"
+    for col in ("precio_anterior", "descripcion_larga"):
+        if _has_col(db, "product_variants", col):
+            cols += f", {col}"
     return cols
 
 
@@ -135,12 +136,14 @@ def _plazo(row: dict) -> str:
     return settings()["plazo_envio"]
 
 
-def _public_variant(variant: dict, venta: int, anterior, descuento) -> dict:
+def _public_variant(variant: dict, venta: int, anterior, descuento, descripcion, imagenes) -> dict:
     """Campos de variante que sí puede ver la tienda. Sin costo ni inventario."""
     return {
         "id": variant.get("id"),
         "clave": variant.get("clave"),
-        "descripcion": variant.get("descripcion"),
+        "descripcion": variant.get("descripcion_larga") or descripcion,
+        "descripcion_corta": variant.get("descripcion"),
+        "imagenes": imagenes,
         "precio_venta": venta,
         "precio_anterior": anterior,
         "descuento": descuento,
@@ -151,6 +154,9 @@ def _public_variant(variant: dict, venta: int, anterior, descuento) -> dict:
 def _build_item(row: dict) -> dict | None:
     if not isinstance(row, dict) or row.get("vendible") is False:
         return None
+    fotos = sorted(_filas(row.get("product_images")), key=_orden_foto)
+    compartidas = [img["url"] for img in fotos if img.get("url") and img.get("variant_id") is None]
+    urls = list(dict.fromkeys(compartidas + [img["url"] for img in fotos if img.get("url")]))
     variantes = []
     for variant in _filas(row.get("product_variants")):
         if variant.get("estado") in _ESTADOS_OCULTOS:
@@ -162,14 +168,19 @@ def _build_item(row: dict) -> dict | None:
             continue
         if venta is None:
             continue
-        variantes.append(_public_variant(variant, venta, anterior, descuento))
+        variant_id = variant.get("id")
+        propias = [
+            img["url"] for img in fotos
+            if img.get("url") and variant_id is not None and img.get("variant_id") == variant_id
+        ]
+        variantes.append(_public_variant(
+            variant, venta, anterior, descuento, row.get("descripcion"), propias + compartidas,
+        ))
     if not variantes:
         return None
 
     variantes.sort(key=lambda v: v["precio_venta"])
     primaria = variantes[0]
-    fotos = sorted(_filas(row.get("product_images")), key=_orden_foto)
-    urls = [img["url"] for img in fotos if img.get("url")]
     atributos = [a for a in _filas(row.get("product_attributes")) if not a.get("variant_id")]
 
     return {
@@ -186,7 +197,7 @@ def _build_item(row: dict) -> dict | None:
         ],
         "variantes": variantes,
         "imagenes": urls,
-        "imagen": urls[0] if urls else None,
+        "imagen": next(iter(primaria["imagenes"] or urls), None),
         "precio": primaria["precio_venta"],
         "precio_anterior": primaria["precio_anterior"],
         "descuento": primaria["descuento"],
@@ -212,7 +223,7 @@ def _list_payload(item: dict) -> dict:
             {
                 "id": v["id"],
                 "clave": v["clave"],
-                "descripcion": v["descripcion"],
+                "descripcion": v["descripcion_corta"],
                 "precio_venta": v["precio_venta"],
                 "precio_anterior": v["precio_anterior"],
                 "descuento": v["descuento"],
@@ -245,7 +256,7 @@ def _load_catalog():
         "id, nombre, descripcion, marca, categoria, categoria_ml, caracteristicas"
         f"{_product_extra(db)}, "
         f"product_variants({_variant_cols(db)}), "
-        "product_images(url, orden), "
+        "product_images(url, orden, variant_id), "
         "product_attributes(nombre, valor, unidad, variant_id)"
     )
     try:
@@ -293,6 +304,7 @@ def _matches(item: dict, q: str) -> bool:
         item.get("descripcion") or "",
         " ".join((v.get("clave") or "") for v in item["variantes"]),
         " ".join((v.get("descripcion") or "") for v in item["variantes"]),
+        " ".join((v.get("descripcion_corta") or "") for v in item["variantes"]),
     ]).lower()
     return q.lower() in blob
 

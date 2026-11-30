@@ -34,7 +34,8 @@ export default function ProductQuickModal({ productoId, onClose }) {
 
   const variante = producto?.variantes?.[varIdx]
   const precio = variante?.precio_venta ?? producto?.precio ?? 0
-  const imagenes = producto?.imagenes ?? []
+  const imagenes = variante?.imagenes?.length ? variante.imagenes : (producto?.imagenes ?? [])
+  const descripcion = variante?.descripcion || producto?.descripcion
 
   const handleAdd = () => {
     if (!producto || !variante) return
@@ -42,7 +43,7 @@ export default function ProductQuickModal({ productoId, onClose }) {
       id: `${producto.id}-${variante.id}`,
       productId: producto.id,
       variantId: variante.id,
-      nombre: `${producto.nombre}${variante.descripcion ? ' · ' + variante.descripcion : ''}`,
+      nombre: `${producto.nombre}${variante.descripcion_corta ? ' · ' + variante.descripcion_corta : ''}`,
       marca: producto.marca,
       clave: variante.clave,
       precio,
@@ -121,7 +122,10 @@ export default function ProductQuickModal({ productoId, onClose }) {
                   <p className="text-xs font-semibold text-graphite-700 mb-2">Variante</p>
                   <div className="flex flex-wrap gap-2">
                     {producto.variantes.map((v, i) => (
-                      <button type="button" key={v.id} onClick={() => setVarIdx(i)}
+                      <button type="button" key={v.id} onClick={() => {
+                        setVarIdx(i)
+                        setImgIdx(0)
+                      }}
                         className={`max-w-full px-3 py-1.5 rounded-md text-xs font-medium border transition-colors break-words
                           ${i === varIdx
                             ? 'bg-kobber-500 text-white border-kobber-500'
@@ -133,8 +137,8 @@ export default function ProductQuickModal({ productoId, onClose }) {
                 </div>
               )}
 
-              {producto.descripcion && (
-                <p className="text-sm text-graphite-700 leading-relaxed line-clamp-3 break-words">{producto.descripcion}</p>
+              {descripcion && (
+                <p className="text-sm text-graphite-700 leading-relaxed line-clamp-3 break-words">{descripcion}</p>
               )}
 
               <div className="flex items-center gap-2 text-xs">
