@@ -36,7 +36,6 @@ function PageFallback() {
 export default function StorePage() {
   const [showSplash] = useState(() => !sessionStorage.getItem(SPLASH_KEY))
   const [splashDone, setSplashDone] = useState(() => !!sessionStorage.getItem(SPLASH_KEY))
-  const [searchQuery, setSearchQuery] = useState('')
   const [quickId, setQuickId] = useState(null)
 
   const handleSplashDone = () => {
@@ -51,7 +50,7 @@ export default function StorePage() {
       )}
 
       <div className="min-h-screen flex flex-col bg-[#F7F4F0] overflow-x-clip">
-        <Header onSearch={setSearchQuery} />
+        <Header />
         <CartDrawer />
         <ProductQuickModal productoId={quickId} onClose={() => setQuickId(null)} />
 
@@ -59,7 +58,7 @@ export default function StorePage() {
           <Suspense fallback={<PageFallback />}>
             <Routes>
               <Route index element={<HomePage onQuickView={setQuickId} />} />
-              <Route path="catalogo" element={<CatalogoPage searchQuery={searchQuery} onQuickView={setQuickId} />} />
+              <Route path="catalogo" element={<CatalogoPage onQuickView={setQuickId} />} />
               <Route path="ofertas" element={<OfertasPage onQuickView={setQuickId} />} />
               <Route path="login" element={<LoginPage />} />
               <Route path="checkout" element={<CheckoutPage />} />

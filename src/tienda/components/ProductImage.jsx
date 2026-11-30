@@ -10,9 +10,9 @@ export default function ProductImage({
   priority = false,
   sizes = '(max-width: 640px) 50vw, 280px',
 }) {
-  const [failed, setFailed] = useState(false)
+  const [failedSrc, setFailedSrc] = useState(null)
 
-  if (!src || failed) {
+  if (!src || failedSrc === src) {
     return (
       <div
         className={`flex items-center justify-center text-graphite-500 bg-graphite-50 ${className}`}
@@ -31,7 +31,7 @@ export default function ProductImage({
   return (
     <img
       src={large}
-      srcSet={`${small} 320w, ${large} ${target}w`}
+      srcSet={small !== large ? `${small} 320w, ${large} ${target}w` : undefined}
       sizes={sizes}
       alt={alt || ''}
       width={target}
@@ -39,7 +39,7 @@ export default function ProductImage({
       loading={priority ? 'eager' : 'lazy'}
       decoding="async"
       {...(priority ? { fetchpriority: 'high' } : {})}
-      onError={() => setFailed(true)}
+      onError={() => setFailedSrc(src)}
       className={`max-w-full ${className}`}
     />
   )

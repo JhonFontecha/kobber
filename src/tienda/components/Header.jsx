@@ -1,23 +1,29 @@
-import { useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { useEffect, useState } from 'react'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { ShoppingCart, Search, User, Menu, X } from 'lucide-react'
 import useCartStore, { selectCount } from '../store/cartStore'
 import logo from '../../assets/logo-k.png'
 
-export default function Header({ onSearch }) {
+export default function Header() {
   const [mobileOpen, setMobileOpen] = useState(false)
-  const [searchVal,  setSearchVal]  = useState('')
+  const { pathname, search } = useLocation()
+  const inCatalog = /^\/tienda\/catalogo\/?$/i.test(pathname)
+  const catalogQuery = inCatalog ? new URLSearchParams(search).get('q') || '' : ''
+  const [searchVal, setSearchVal] = useState(catalogQuery)
+  useEffect(() => setSearchVal(catalogQuery), [catalogQuery, pathname, search])
   const count   = useCartStore(selectCount)
   const setOpen = useCartStore(s => s.setOpen)
   const navigate = useNavigate()
 
   const handleSearch = (e) => {
     e.preventDefault()
-    if (searchVal.trim()) {
-      onSearch?.(searchVal.trim())
-      navigate('/tienda/catalogo')
-      setMobileOpen(false)
-    }
+    const q = searchVal.trim()
+    if (!inCatalog && !q) return
+    const params = new URLSearchParams(inCatalog ? search : '')
+    if (q) params.set('q', q)
+    else params.delete('q')
+    navigate({ pathname: '/tienda/catalogo', search: params.toString() })
+    setMobileOpen(false)
   }
 
   const navLinks = [

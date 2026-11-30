@@ -1,6 +1,13 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 
 const EMPTY = { productos: [], total: 0, page: 1, pages: 0, page_size: 24, categorias: [], marcas: [] }
+const PREFETCH_MAX_AGE = 120_000
+
+async function fetchPage(query, page, signal) {
+  const res = await window.fetch(`/api/store/productos?${query}&page=${page}`, { signal })
+  if (!res.ok) throw new Error(`Error ${res.status}`)
+  return res.json()
+}
 
 export function useStoreProducts({
   q = '',
@@ -10,46 +17,74 @@ export function useStoreProducts({
   maxPrice = '',
   soloStock = false,
   enOferta = false,
-  orden = 'nombre',
+  orden,
   page = 1,
   pageSize = 24,
 } = {}) {
   const [data, setData] = useState(EMPTY)
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState(null)
-  const categoriasKey = categorias.join('|')
-  const marcasKey = marcas.join('|')
+  const [settled, setSettled] = useState(null)
+  const [revision, setRevision] = useState(0)
+  const prefetch = useRef(null)
+  const params = new URLSearchParams({ page_size: String(pageSize) })
+  if (orden) params.set('orden', orden)
+  if (q) params.set('q', q)
+  categorias.forEach(c => params.append('categoria', c))
+  marcas.forEach(m => params.append('marca', m))
+  if (minPrice !== '' && minPrice != null) params.set('min_price', String(minPrice))
+  if (maxPrice !== '' && maxPrice != null) params.set('max_price', String(maxPrice))
+  if (soloStock) params.set('solo_stock', 'true')
+  if (enOferta) params.set('en_oferta', 'true')
+  const query = params.toString()
+  const request = JSON.stringify([query, page, revision])
 
-  const fetchProducts = useCallback(async () => {
-    setLoading(true)
-    setError(null)
-    try {
-      const params = new URLSearchParams()
-      params.set('page', String(page))
-      params.set('page_size', String(pageSize))
-      params.set('orden', orden)
-      if (q) params.set('q', q)
-      categoriasKey.split('|').filter(Boolean).forEach(c => params.append('categoria', c))
-      marcasKey.split('|').filter(Boolean).forEach(m => params.append('marca', m))
-      if (minPrice !== '' && minPrice != null) params.set('min_price', String(minPrice))
-      if (maxPrice !== '' && maxPrice != null) params.set('max_price', String(maxPrice))
-      if (soloStock) params.set('solo_stock', 'true')
-      if (enOferta) params.set('en_oferta', 'true')
+  useEffect(() => () => {
+    prefetch.current?.controller.abort()
+    prefetch.current = null
+  }, [query, revision])
 
-      const res = await window.fetch(`/api/store/productos?${params}`)
-      if (!res.ok) throw new Error(`Error ${res.status}`)
-      setData(await res.json())
-    } catch (e) {
-      setError(e.message)
-      setData(EMPTY)
-    } finally {
-      setLoading(false)
+  useEffect(() => {
+    const controller = new AbortController()
+    const cached = prefetch.current
+    if (cached && cached.page !== page) {
+      cached.controller.abort()
+      prefetch.current = null
     }
-  }, [q, categoriasKey, marcasKey, minPrice, maxPrice, soloStock, enOferta, orden, page, pageSize])
 
-  useEffect(() => { fetchProducts() }, [fetchProducts])
+    async function load() {
+      try {
+        const prefetched = cached?.page === page && Date.now() < cached.expires
+          ? await cached.promise
+          : null
+        if (controller.signal.aborted) return
+        const result = prefetched || await fetchPage(query, page, controller.signal)
+        if (controller.signal.aborted) return
+        setData(result)
+        setSettled({ request, error: null })
 
-  return { ...data, loading, error, refetch: fetchProducts }
+        prefetch.current?.controller.abort()
+        prefetch.current = null
+        if (result.page < result.pages) {
+          const next = result.page + 1
+          const nextController = new AbortController()
+          prefetch.current = {
+            page: next,
+            controller: nextController,
+            expires: Date.now() + PREFETCH_MAX_AGE,
+            promise: fetchPage(query, next, nextController.signal).catch(() => null),
+          }
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) setSettled({ request, error: error.message })
+      }
+    }
+
+    load()
+    return () => controller.abort()
+  }, [query, page, request])
+
+  const refetch = useCallback(() => setRevision(value => value + 1), [])
+  const loading = settled?.request !== request
+  return { ...data, loading, error: loading ? null : settled.error, refetch }
 }
 
 export async function fetchProductoDetalle(id) {
