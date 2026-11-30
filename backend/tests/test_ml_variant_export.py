@@ -76,11 +76,11 @@ class MLVariantExportTests(unittest.TestCase):
         shared = "https://example.test/shared"
         self.assertEqual(rows, [
             ('Alicates de extensión 8"', "Detalle 8", f"https://example.test/8,{shared}",
-             "PEX-8", 0, 88, "PEX-8", "017350", 8, "pulgadas", "Acero", None),
+             "017350", 0, 88, "PEX-8", "017350", 8, "pulgadas", "Acero", None),
             ('Alicates de extensión 10"', "Detalle 10", f"https://example.test/10,{shared}",
-             "PEX-10", 2, 120, "PEX-10", "17351", 25, "cm", "Acero", None),
+             "17351", 2, 120, "PEX-10", "17351", 25, "cm", "Acero", None),
             ("Alicates de extensión 17352", "Descripción de familia", shared,
-             "17352", 4, 132, "17352", "17352", 12, "pulgadas", "Acero", None),
+             "17352", 4, 132, None, "17352", 12, "pulgadas", "Acero", None),
         ])
 
     def test_long_family_name_leaves_room_for_the_variant(self):

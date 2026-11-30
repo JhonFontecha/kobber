@@ -1627,7 +1627,7 @@ def render_ml_variant_template(
         default_vals: dict = {}
         for field, col in cols.items():
             v = ws.cell(8, col).value
-            if v and field not in ("titulo", "ean", "sku", "stock", "precio", "descripcion"):
+            if v and field not in ("titulo", "ean", "sku", "stock", "precio", "descripcion", "modelo"):
                 default_vals[col] = v
 
         productos_hoja = cat_to_products.get(hoja, [])
@@ -1671,10 +1671,10 @@ def render_ml_variant_template(
                         ws.cell(first_empty, cols[field]).value = val
 
                 w("titulo",           titulo)
-                w("sku",              clave or codigo)
+                w("sku",              codigo)
                 if codigo_col and codigo:
                     ws.cell(first_empty, codigo_col).value = codigo
-                w("modelo",           clave or codigo)
+                w("modelo",           clave)
                 w("marca",            p.get("marca", ""))
                 w("descripcion",      descripcion)
                 stock_val = stocks_map.get(str(v.get("id")))

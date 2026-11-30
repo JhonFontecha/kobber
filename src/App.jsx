@@ -543,7 +543,7 @@ function ProductCard({
   // Normalize field names: handles both Claude extraction format and Supabase format
   const variantes  = p.variantes       || p.product_variants || []
   const imagenes   = p.imagenes        || p.product_images   || []
-  const primeraSku = variantes[0]?.clave || variantes[0]?.codigo || p.sku
+  const primeraSku = variantes[0]?.codigo || p.sku
 
   // ── Mejorar con IA ──────────────────────────────────────────────────────────
   const [enhancing,     setEnhancing]     = useState(false)
