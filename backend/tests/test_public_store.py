@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from dev_fixtures import build_fixture_store
 from main_public import app
+from memory_store import MemoryQuery
 from routes import auth, store
 from store_pricing import iva_incluido, precio_venta
 
@@ -110,6 +111,64 @@ class PublicStoreTests(unittest.TestCase):
         self.assertEqual(detalle.json()["precio"], 12480)
         self.assertNotIn("precio_distribuidor", detalle.text)
         self.assertIn("descripcion", detalle.json())
+
+    def test_catalogo_muestra_descripcion_y_fotos_por_variante(self):
+        producto = self.memory.tables["products"][0]
+        primaria = producto["product_variants"][0]
+        primaria["descripcion_larga"] = "Descripción de la aceitera de 180 ml."
+        segunda = dict(primaria, id="var-aceite-grande", clave="GRANDE",
+                       descripcion_larga="", precio_distribuidor=15000)
+        producto["product_variants"] = [segunda, primaria]
+        producto["product_images"] = [
+            {"url": "compartida-2", "orden": 4, "variant_id": None},
+            {"url": "primaria-2", "orden": 3, "variant_id": primaria["id"]},
+            {"url": "segunda", "orden": 0, "variant_id": segunda["id"]},
+            {"url": "compartida-1", "orden": 1, "variant_id": None},
+            {"url": "primaria-1", "orden": 2, "variant_id": primaria["id"]},
+            {"url": "primaria-1", "orden": 5, "variant_id": primaria["id"]},
+        ]
+
+        with mock.patch.object(MemoryQuery, "select", autospec=True,
+                               side_effect=MemoryQuery.select) as select:
+            respuesta = self.client.get("/api/store/productos/prod-aceite")
+        self.assertEqual(respuesta.status_code, 200)
+        consulta = next(call.args[1] for call in select.call_args_list
+                        if call.args[0].table == "products" and "product_variants(" in call.args[1])
+        self.assertIn("product_images(url, orden, variant_id)", consulta)
+        self.assertIn("descripcion_larga", consulta)
+
+        detalle = respuesta.json()
+        v1, v2 = detalle["variantes"]
+        self.assertEqual(v1["id"], primaria["id"])
+        self.assertEqual(v1["descripcion"], primaria["descripcion_larga"])
+        self.assertEqual(v1["descripcion_corta"], primaria["descripcion"])
+        self.assertEqual(v1["imagenes"],
+                         ["primaria-1", "primaria-2", "primaria-1", "compartida-1", "compartida-2"])
+        self.assertEqual(v2["descripcion"], producto["descripcion"])
+        self.assertEqual(v2["imagenes"], ["segunda", "compartida-1", "compartida-2"])
+        self.assertEqual(detalle["imagenes"],
+                         ["compartida-1", "compartida-2", "segunda", "primaria-1", "primaria-2"])
+
+        listado = self.client.get("/api/store/productos").json()["productos"]
+        tarjeta = next(p for p in listado if p["id"] == producto["id"])
+        self.assertEqual(tarjeta["imagen"], "primaria-1")
+        # El listado es liviano: etiqueta corta y sin galería por variante.
+        self.assertNotIn("imagenes", tarjeta["variantes"][0])
+        self.assertEqual(tarjeta["variantes"][0]["descripcion"], v1["descripcion_corta"])
+
+    def test_catalogo_sin_columna_descripcion_larga(self):
+        seleccionar = MemoryQuery.select
+
+        def select(query, columns):
+            if "descripcion_larga" in columns:
+                raise RuntimeError("No existe product_variants.descripcion_larga")
+            return seleccionar(query, columns)
+
+        with mock.patch.object(MemoryQuery, "select", autospec=True, side_effect=select):
+            respuesta = self.client.get("/api/store/productos/prod-aceite")
+        self.assertEqual(respuesta.status_code, 200)
+        detalle = respuesta.json()
+        self.assertEqual(detalle["variantes"][0]["descripcion"], detalle["descripcion"])
 
     def test_paginacion(self):
         res = self.client.get("/api/store/productos", params={"page": 1, "page_size": 1, "orden": "nombre"})
