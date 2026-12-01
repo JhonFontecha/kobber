@@ -23,7 +23,7 @@ def cop(value: float) -> int:
 
 def settings() -> dict:
     return {
-        "margen_default": float(os.getenv("KOBBER_MARGEN_DEFAULT", "30")),
+        "margen_default": float(os.getenv("KOBBER_MARGEN_DEFAULT", "0")),
         "envio": int(os.getenv("KOBBER_ENVIO_COSTO", "15000")),
         "envio_gratis_desde": int(os.getenv("KOBBER_ENVIO_GRATIS_DESDE", "200000")),
         "iva": float(os.getenv("KOBBER_IVA", str(IVA_DEFAULT))),
