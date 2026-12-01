@@ -101,7 +101,7 @@ def _has_col(db, table: str, column: str) -> bool:
 
 def _variant_cols(db) -> str:
     cols = _VARIANT_BASE
-    for col in ("precio_anterior", "descripcion_larga"):
+    for col in ("precio_anterior", "descripcion_larga", "codigo"):
         if _has_col(db, "product_variants", col):
             cols += f", {col}"
     return cols
@@ -145,6 +145,7 @@ def _public_variant(variant: dict, venta: int, anterior, descuento, descripcion,
     return {
         "id": variant.get("id"),
         "clave": variant.get("clave"),
+        "codigo": variant.get("codigo"),
         "descripcion": variant.get("descripcion_larga") or descripcion,
         "descripcion_corta": variant.get("descripcion"),
         "imagenes": imagenes,
@@ -222,7 +223,7 @@ def _build_item(row: dict) -> dict | None:
     }
 
 
-def _list_payload(item: dict) -> dict:
+def _list_payload(item: dict, matching_variant=None) -> dict:
     return {
         "id": item["id"],
         "nombre": item["nombre"],
@@ -235,10 +236,12 @@ def _list_payload(item: dict) -> dict:
         "imagen": item["imagen"],
         "disponible": True,
         "plazo_envio": item["plazo_envio"],
+        "variante_coincidente": matching_variant,
         "variantes": [
             {
                 "id": v["id"],
                 "clave": v["clave"],
+                "codigo": v["codigo"],
                 "descripcion": v["descripcion_corta"],
                 "precio_venta": v["precio_venta"],
                 "precio_anterior": v["precio_anterior"],
@@ -292,10 +295,15 @@ def _fixture_catalog_list(items, params):
         and (not params["p_en_oferta"] or item["descuento"] is not None)
     ]
     scores = {}
+    matches = {}
     if params["p_q"]:
-        scores = {item["id"]: search_score(item, params["p_q"]) for item in rows}
-        fts = [item for item in rows if scores[item["id"]][0]]
-        rows = fts or [item for item in rows if scores[item["id"]][1] >= 0.5]
+        for item in rows:
+            scores[item["id"]], matches[item["id"]] = search_score(item, params["p_q"])
+        has_fts = any(fts for _, fts, _ in scores.values())
+        rows = [
+            item for item in rows
+            if (score := scores[item["id"]])[0] or score[1] or (not has_fts and score[2] >= 0.5)
+        ]
 
     rows.sort(key=lambda item: (item["nombre"].lower(), item["id"]))
     orden = params["p_orden"]
@@ -308,7 +316,7 @@ def _fixture_catalog_list(items, params):
     page, size = params["p_page"], params["p_page_size"]
     start = (page - 1) * size
     return {
-        "productos": [_list_payload(item) for item in rows[start:start + size]],
+        "productos": [_list_payload(item, matches.get(item["id"])) for item in rows[start:start + size]],
         "total": len(rows), "page": page, "page_size": size,
         "pages": (len(rows) + size - 1) // size,
     }
@@ -343,7 +351,11 @@ def _rpc_card(card, plazo_default):
         **{key: card[key] for key in fields},
         "disponible": True,
         "plazo_envio": card.get("plazo_envio") or plazo_default,
-        "variantes": [{key: v[key] for key in variant_fields} for v in card["variantes"]],
+        "variante_coincidente": card.get("variante_coincidente"),
+        "variantes": [
+            {**{key: v[key] for key in variant_fields}, "codigo": v.get("codigo")}
+            for v in card["variantes"]
+        ],
     }
 
 

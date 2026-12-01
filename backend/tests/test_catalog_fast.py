@@ -28,7 +28,9 @@ class CatalogFastTests(unittest.TestCase):
 
     def test_list_forwards_filters_pagination_search_and_server_margin(self):
         card = store._list_payload(store._build_item(self.row))
-        card.update(dict.fromkeys(INTERNAL, "private"), plazo_envio=None)
+        variant_id = card["variantes"][0]["id"]
+        card.update(dict.fromkeys(INTERNAL, "private"), plazo_envio=None, variante_coincidente=variant_id)
+        card["variantes"][0]["codigo"] = 44232
         card["variantes"][0].update(dict.fromkeys(INTERNAL, "private"))
         listing = Mock()
         listing.execute.return_value.data = {
@@ -61,11 +63,14 @@ class CatalogFastTests(unittest.TestCase):
         self.assertEqual(set(body), {"productos", "total", "page", "page_size", "pages", "categorias", "marcas"})
         self.assertEqual((body["total"], body["page"], body["pages"], body["page_size"]), (49, 2, 2, 48))
         self.assertEqual(body["productos"][0]["plazo_envio"], "Envío de prueba")
+        self.assertEqual(body["productos"][0]["variante_coincidente"], variant_id)
+        self.assertEqual(body["productos"][0]["variantes"][0]["codigo"], 44232)
         for key in INTERNAL:
             self.assertNotIn(f'"{key}"', response.text)
 
     def test_detail_uses_one_id_and_prefers_thumb(self):
         self.row["id"] = PRODUCT_ID
+        self.row["product_variants"][0]["codigo"] = 44232
         self.row["product_images"][0]["thumb_480"] = "https://storage.example/thumb.webp"
         self.row["product_attributes"].append({"nombre": "Oculto", "variant_id": "internal"})
         query = self.db.table.return_value.select.return_value
@@ -76,7 +81,10 @@ class CatalogFastTests(unittest.TestCase):
             self.db.table.assert_called_once_with("products")
             query.eq.assert_called_once_with("id", PRODUCT_ID)
             query.eq.return_value.limit.assert_called_once_with(1)
-            self.assertIn("thumb_480", self.db.table.return_value.select.call_args.args[0])
+            columns = self.db.table.return_value.select.call_args.args[0]
+            self.assertIn("thumb_480", columns)
+            self.assertIn("codigo", columns)
+            self.assertEqual(response.json()["variantes"][0]["codigo"], 44232)
             self.assertEqual(response.headers["cache-control"], "public, max-age=180")
             self.assertEqual(response.json()["imagen"], "https://storage.example/thumb.webp")
             self.assertEqual(response.json()["variantes"][0]["imagenes"], ["https://storage.example/thumb.webp"])
@@ -141,3 +149,66 @@ class CatalogFastTests(unittest.TestCase):
 
         results = self.client.get("/productos", params={"q": "martillo madera"}).json()["productos"]
         self.assertEqual(results, [])
+
+    def test_fixture_search_by_code_or_sku_selects_visible_non_primary_variant(self):
+        fixture = build_fixture_store()
+        self.get_db.return_value = fixture
+        product = fixture.tables["products"][0]
+        primary = product["product_variants"][0]
+        primary["codigo"] = 11110
+        product["product_variants"].extend([
+            {**primary, "id": "var-secundaria", "codigo": 44232, "clave": "BAV-1/4", "precio_distribuidor": 12000},
+            {**primary, "id": "var-oculta", "codigo": 17350, "clave": "PEX-8", "estado": "inactivo"},
+            {**primary, "id": "var-sin-precio", "codigo": 17351, "clave": "PEX-9", "precio_distribuidor": None},
+        ])
+
+        for query in ("44232", "442", "232", "BAV-1/4", "bav-1/4", "bav-", "1/4"):
+            with self.subTest(query=query):
+                results = self.client.get("/productos", params={"q": query}).json()["productos"]
+                self.assertEqual([row["id"] for row in results], [product["id"]])
+                self.assertEqual(results[0]["variante_coincidente"], "var-secundaria")
+                self.assertEqual([v["codigo"] for v in results[0]["variantes"]], [11110, 44232])
+
+        for query in ("2", "17350", "17351", "PEX-8", "PEX-9"):
+            with self.subTest(query=query):
+                self.assertEqual(self.client.get("/productos", params={"q": query}).json()["productos"], [])
+
+        for query in ("bav-%", "bav-_"):
+            with self.subTest(query=query):
+                results = self.client.get("/productos", params={"q": query}).json()["productos"]
+                self.assertTrue(all(row["variante_coincidente"] is None for row in results))
+
+    def test_fixture_identifier_ranking_respects_filters_and_explicit_sort(self):
+        fixture = build_fixture_store()
+        self.get_db.return_value = fixture
+        exact, prefix, contains = fixture.tables["products"]
+        exact["product_variants"][0].update(clave="AB-4", codigo=44232)
+        prefix["product_variants"][0].update(clave="AB-40", codigo=442320)
+        original = contains["product_variants"][0]
+        original.update(clave="XAB-4", codigo=1442320)
+        contains["product_variants"].append({**original, "id": "var-a", "precio_distribuidor": 12000})
+
+        for query in ("ab-4", "44232"):
+            with self.subTest(query=query):
+                results = self.client.get("/productos", params={"q": query}).json()["productos"]
+                self.assertEqual([row["id"] for row in results], [exact["id"], prefix["id"], contains["id"]])
+                self.assertEqual(results[-1]["variante_coincidente"], "var-a")
+                results = self.client.get("/productos", params={"q": query, "orden": "precio-asc"}).json()["productos"]
+                self.assertEqual([row["id"] for row in results], [contains["id"], exact["id"], prefix["id"]])
+                results = self.client.get(
+                    "/productos", params={"q": query, "categoria": prefix["categoria_ml"]},
+                ).json()["productos"]
+                self.assertEqual([row["id"] for row in results], [prefix["id"]])
+
+    def test_fixture_partial_sku_keeps_text_and_typo_matches(self):
+        fixture = build_fixture_store()
+        self.get_db.return_value = fixture
+        text_match, sku_match = fixture.tables["products"][:2]
+        text_match["nombre"] = "Martillo de acero"
+        sku_match["product_variants"][0]["clave"] = "XMARTILOMARTILLOX"
+
+        for query in ("martillo", "martilo"):
+            with self.subTest(query=query):
+                results = self.client.get("/productos", params={"q": query}).json()["productos"]
+                self.assertEqual([row["id"] for row in results], [sku_match["id"], text_match["id"]])
+                self.assertIsNone(results[1]["variante_coincidente"])

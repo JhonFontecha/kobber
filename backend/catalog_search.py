@@ -3,9 +3,25 @@ import re
 import unicodedata
 
 
+def _normalize(text):
+    normalized = unicodedata.normalize("NFKD", str(text if text is not None else "").strip().casefold())
+    return "".join(c for c in normalized if not unicodedata.combining(c))
+
+
 def _words(text):
-    normalized = unicodedata.normalize("NFKD", (text or "").casefold())
-    return re.findall(r"[^\W_]+", "".join(c for c in normalized if not unicodedata.combining(c)))
+    return re.findall(r"[^\W_]+", _normalize(text))
+
+
+def _identifier_score(value, query):
+    value = _normalize(value)
+    if query and value == query:
+        return 3
+    if len(query) >= 2:
+        if value.startswith(query):
+            return 2
+        if query in value:
+            return 1
+    return 0
 
 
 def _trigrams(word):
@@ -18,7 +34,7 @@ def _similarity(a, b):
     return len(a & b) / len(a | b)
 
 
-def search_score(item, query):
+def _text_score(item, query):
     tokens = _words(query)
     terms = set(tokens)
     primary = _words(item["nombre"])
@@ -36,3 +52,14 @@ def search_score(item, query):
         if len(term) >= 4:
             return 0, max((_similarity(term, word) for word in primary), default=0)
     return 0, 0
+
+
+def search_score(item, query):
+    needle = _normalize(query)
+    matches = (
+        (max(_identifier_score(v.get("codigo"), needle), _identifier_score(v.get("clave"), needle)), v["id"])
+        for v in item["variantes"]
+    )
+    identifier, variant_id = min(matches, key=lambda match: (-match[0], str(match[1])), default=(0, None))
+    fts, typo = _text_score(item, query)
+    return (identifier, fts, typo), variant_id if identifier else None

@@ -36,7 +36,7 @@ function PageFallback() {
 export default function StorePage() {
   const [showSplash] = useState(() => !sessionStorage.getItem(SPLASH_KEY))
   const [splashDone, setSplashDone] = useState(() => !!sessionStorage.getItem(SPLASH_KEY))
-  const [quickId, setQuickId] = useState(null)
+  const [quickView, setQuickView] = useState(null)
 
   const handleSplashDone = () => {
     sessionStorage.setItem(SPLASH_KEY, '1')
@@ -52,14 +52,16 @@ export default function StorePage() {
       <div className="min-h-screen flex flex-col bg-[#F7F4F0] overflow-x-clip">
         <Header />
         <CartDrawer />
-        <ProductQuickModal productoId={quickId} onClose={() => setQuickId(null)} />
+        {quickView && (
+          <ProductQuickModal key={quickView.productoId} {...quickView} onClose={() => setQuickView(null)} />
+        )}
 
         <main className="flex-1 min-w-0">
           <Suspense fallback={<PageFallback />}>
             <Routes>
-              <Route index element={<HomePage onQuickView={setQuickId} />} />
-              <Route path="catalogo" element={<CatalogoPage onQuickView={setQuickId} />} />
-              <Route path="ofertas" element={<OfertasPage onQuickView={setQuickId} />} />
+              <Route index element={<HomePage onQuickView={setQuickView} />} />
+              <Route path="catalogo" element={<CatalogoPage onQuickView={setQuickView} />} />
+              <Route path="ofertas" element={<OfertasPage onQuickView={setQuickView} />} />
               <Route path="login" element={<LoginPage />} />
               <Route path="checkout" element={<CheckoutPage />} />
               <Route path="producto/:id" element={<ProductDetailPage />} />

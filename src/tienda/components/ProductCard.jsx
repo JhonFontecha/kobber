@@ -4,15 +4,46 @@ import useCartStore from '../store/cartStore'
 import { fmt } from '../lib/format'
 import ProductImage from './ProductImage'
 
-export default function ProductCard({ producto, onQuickView, priority = false }) {
+function normalizeIdentifier(value) {
+  return String(value ?? '').trim().toLowerCase().normalize('NFKD').replace(/\p{M}/gu, '')
+}
+
+function findMatchingVariant(variants, matchingId, query) {
+  const serverMatch = variants.find(v => v.id === matchingId)
+  if (serverMatch) return serverMatch
+
+  const needle = normalizeIdentifier(query)
+  if (!needle) return undefined
+  let best
+  let bestScore = 0
+  for (const variant of variants) {
+    for (const field of [variant.codigo, variant.clave]) {
+      const value = normalizeIdentifier(field)
+      const score = value === needle ? 3
+        : needle.length < 2 ? 0
+        : value.startsWith(needle) ? 2
+        : value.includes(needle) ? 1 : 0
+      if (score > bestScore || (score > 0 && score === bestScore && String(variant.id) < String(best.id))) {
+        best = variant
+        bestScore = score
+      }
+    }
+  }
+  return best
+}
+
+export default function ProductCard({ producto, searchQuery, onQuickView, priority = false }) {
   const addItem = useCartStore(s => s.addItem)
   const setOpen = useCartStore(s => s.setOpen)
 
   const imagen = producto.imagen || producto.imagenes?.[0] || ''
-  const variante = producto.variantes?.[0]
+  const variants = producto.variantes ?? []
+  const matchedVariant = findMatchingVariant(variants, producto.variante_coincidente, searchQuery)
+  const variante = matchedVariant ?? variants[0]
+  const detailUrl = `/tienda/producto/${producto.id}${matchedVariant ? `?variante=${encodeURIComponent(matchedVariant.id)}` : ''}`
   const precio = variante?.precio_venta ?? producto.precio ?? 0
-  const precioAnt = variante?.precio_anterior ?? producto.precio_anterior ?? null
-  const descuento = variante?.descuento ?? producto.descuento ?? 0
+  const precioAnt = variante ? variante.precio_anterior : producto.precio_anterior
+  const descuento = (variante ? variante.descuento : producto.descuento) ?? 0
   const plazo = producto.plazo_envio
 
   const handleAdd = (e) => {
@@ -35,14 +66,14 @@ export default function ProductCard({ producto, onQuickView, priority = false })
   const handleQuick = (e) => {
     e.preventDefault()
     e.stopPropagation()
-    onQuickView?.(producto.id)
+    onQuickView?.({ productoId: producto.id, matchingVariantId: matchedVariant?.id })
   }
 
   return (
     <article className="group flex flex-col overflow-hidden bg-white border border-graphite-200
                          rounded-lg shadow-card hover:shadow-float hover:-translate-y-0.5
                          transition-all duration-200 min-w-0">
-      <Link to={`/tienda/producto/${producto.id}`}
+      <Link to={detailUrl}
             className="relative overflow-hidden bg-graphite-50 aspect-square block">
         <ProductImage
           src={imagen}
@@ -76,7 +107,7 @@ export default function ProductCard({ producto, onQuickView, priority = false })
         <p className="text-[10px] font-bold text-kobber-800 uppercase tracking-wider mb-0.5">
           {producto.marca}
         </p>
-        <Link to={`/tienda/producto/${producto.id}`}
+        <Link to={detailUrl}
           className="text-sm font-medium text-graphite-800 leading-snug flex-1 line-clamp-2
                      hover:text-kobber-700 transition-colors break-words">
           {producto.nombre}

@@ -203,7 +203,7 @@ export default function CatalogoPage({ onQuickView }) {
           ) : (
             <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-3 sm:gap-4">
               {productos.map((p, index) => (
-                <ProductCard key={p.id} producto={p} priority={index < 4} onQuickView={onQuickView} />
+                <ProductCard key={p.id} producto={p} searchQuery={searchQuery} priority={index < 4} onQuickView={onQuickView} />
               ))}
             </div>
           )}

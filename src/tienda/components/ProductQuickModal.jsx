@@ -6,7 +6,7 @@ import { fetchProductoDetalle } from '../hooks/useStoreProducts'
 import { fmt } from '../lib/format'
 import ProductImage from './ProductImage'
 
-export default function ProductQuickModal({ productoId, onClose }) {
+export default function ProductQuickModal({ productoId, matchingVariantId, onClose }) {
   const [producto, setProducto] = useState(null)
   const [loading, setLoading] = useState(true)
   const [varIdx, setVarIdx] = useState(0)
@@ -14,25 +14,28 @@ export default function ProductQuickModal({ productoId, onClose }) {
   const addItem = useCartStore(s => s.addItem)
 
   useEffect(() => {
-    if (!productoId) return
+    let active = true
     setLoading(true)
-    setVarIdx(0); setImgIdx(0)
     fetchProductoDetalle(productoId)
-      .then(setProducto)
-      .catch(() => setProducto(null))
-      .finally(() => setLoading(false))
-  }, [productoId])
+      .then(detail => {
+        if (!active) return
+        setProducto(detail)
+        setVarIdx(Math.max(0, detail.variantes.findIndex(v => v.id === matchingVariantId)))
+        setImgIdx(0)
+      })
+      .catch(() => { if (active) setProducto(null) })
+      .finally(() => { if (active) setLoading(false) })
+    return () => { active = false }
+  }, [productoId, matchingVariantId])
 
   useEffect(() => {
-    if (!productoId) return undefined
     const onKey = (e) => { if (e.key === 'Escape') onClose() }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [productoId, onClose])
 
-  if (!productoId) return null
-
   const variante = producto?.variantes?.[varIdx]
+  const linkedVariantId = matchingVariantId != null || varIdx > 0 ? variante?.id : null
   const precio = variante?.precio_venta ?? producto?.precio ?? 0
   const imagenes = variante?.imagenes?.length ? variante.imagenes : (producto?.imagenes ?? [])
   const descripcion = variante?.descripcion || producto?.descripcion
@@ -154,7 +157,7 @@ export default function ProductQuickModal({ productoId, onClose }) {
                              disabled:opacity-40 disabled:cursor-not-allowed">
                   <ShoppingCart size={16} aria-hidden="true" /> Agregar al carrito
                 </button>
-                <Link to={`/tienda/producto/${producto.id}`} onClick={onClose}
+                <Link to={`/tienda/producto/${producto.id}${linkedVariantId != null ? `?variante=${encodeURIComponent(linkedVariantId)}` : ''}`} onClick={onClose}
                   className="w-full flex items-center justify-center gap-2 py-2.5 border border-graphite-200
                              text-graphite-700 font-medium rounded-lg hover:border-kobber-500 hover:text-kobber-700
                              transition-colors text-sm">
